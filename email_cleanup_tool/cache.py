@@ -1,0 +1,483 @@
+"""Local SQLite header cache with resumable per-folder sync cursors.
+
+Only lightweight metadata is stored: account, folder, message id, sender,
+subject, date, and exact ``size_bytes``. Bodies stay on the server and are
+fetched when the reading pane needs them. The database lives in a user-local
+directory and is gitignored.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable, Optional, Sequence
+
+from .headers import format_display_date
+from .models import PageCursor, SenderGroup, SpamMessage, SyncState
+from .paths import default_cache_path
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    account_key TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    sender_email TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    date_iso TEXT NOT NULL DEFAULT '',
+    timestamp REAL NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_key, folder, msg_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_sender
+    ON messages (account_key, folder, sender_email);
+CREATE INDEX IF NOT EXISTS idx_messages_timestamp
+    ON messages (account_key, folder, timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    account_key TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    cursor TEXT NOT NULL DEFAULT '',
+    next_page_token TEXT,
+    oldest_uid TEXT,
+    newest_uid TEXT,
+    total_indexed INTEGER NOT NULL DEFAULT 0,
+    estimated_total INTEGER,
+    last_sync_time TEXT NOT NULL DEFAULT '',
+    complete INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_key, folder)
+);
+"""
+
+
+def _parse_iso(value: str) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+class HeaderCache:
+    """Thread-safe SQLite store for lightweight message headers.
+
+    A process-wide lock serializes reads and writes because the GUI loads
+    pages on a background thread while the Tk thread refreshes sender lists.
+    """
+
+    def __init__(self, path: Optional[Path | str] = None) -> None:
+        self.path = Path(path) if path else default_cache_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._ensure_size_column_locked()
+            self._conn.commit()
+
+    def _ensure_size_column_locked(self) -> None:
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "size_bytes" not in columns:
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0"
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def upsert_messages(
+        self,
+        account_key: str,
+        folder: str,
+        messages: Sequence[SpamMessage],
+    ) -> int:
+        if not messages:
+            return 0
+        rows = [
+            (
+                account_key,
+                folder,
+                message.msg_id,
+                message.sender_email,
+                message.display_name or "",
+                message.subject or "",
+                message.date_iso,
+                message.timestamp,
+                int(message.size_bytes or 0),
+            )
+            for message in messages
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO messages (
+                    account_key, folder, msg_id, sender_email,
+                    display_name, subject, date_iso, timestamp, size_bytes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_key, folder, msg_id) DO UPDATE SET
+                    sender_email=excluded.sender_email,
+                    display_name=excluded.display_name,
+                    subject=excluded.subject,
+                    date_iso=excluded.date_iso,
+                    timestamp=excluded.timestamp,
+                    size_bytes=excluded.size_bytes
+                """,
+                rows,
+            )
+            self._refresh_indexed_count_locked(account_key, folder)
+            self._conn.commit()
+        return len(rows)
+
+    def delete_messages(
+        self,
+        account_key: str,
+        folder: str,
+        msg_ids: Sequence[str],
+    ) -> int:
+        if not msg_ids:
+            return 0
+        deleted = 0
+        with self._lock:
+            # SQLite has a default variable limit; chunk the IN clause.
+            for start in range(0, len(msg_ids), 400):
+                chunk = list(msg_ids[start : start + 400])
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = self._conn.execute(
+                    f"""
+                    DELETE FROM messages
+                    WHERE account_key=? AND folder=? AND msg_id IN ({placeholders})
+                    """,
+                    [account_key, folder, *chunk],
+                )
+                deleted += cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+            self._refresh_indexed_count_locked(account_key, folder)
+            self._conn.commit()
+        return deleted
+
+    def delete_sender_messages(
+        self,
+        account_key: str,
+        folder: str,
+        sender_emails: Sequence[str],
+    ) -> list[str]:
+        if not sender_emails:
+            return []
+        ids: list[str] = []
+        with self._lock:
+            for email in sender_emails:
+                rows = self._conn.execute(
+                    """
+                    SELECT msg_id FROM messages
+                    WHERE account_key=? AND folder=? AND sender_email=?
+                    """,
+                    (account_key, folder, email),
+                ).fetchall()
+                ids.extend(row["msg_id"] for row in rows)
+            if ids:
+                for start in range(0, len(ids), 400):
+                    chunk = ids[start : start + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    self._conn.execute(
+                        f"""
+                        DELETE FROM messages
+                        WHERE account_key=? AND folder=? AND msg_id IN ({placeholders})
+                        """,
+                        [account_key, folder, *chunk],
+                    )
+            self._refresh_indexed_count_locked(account_key, folder)
+            self._conn.commit()
+        return ids
+
+    def list_senders(self, account_key: str, folder: str) -> list[SenderGroup]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    sender_email,
+                    COUNT(*) AS cnt,
+                    MAX(timestamp) AS latest_ts,
+                    COALESCE(SUM(size_bytes), 0) AS total_size
+                FROM messages
+                WHERE account_key=? AND folder=?
+                GROUP BY sender_email
+                """,
+                (account_key, folder),
+            ).fetchall()
+            groups: list[SenderGroup] = []
+            for row in rows:
+                email = row["sender_email"]
+                name_rows = self._conn.execute(
+                    """
+                    SELECT display_name, timestamp
+                    FROM messages
+                    WHERE account_key=? AND folder=? AND sender_email=?
+                    ORDER BY timestamp DESC
+                    """,
+                    (account_key, folder, email),
+                ).fetchall()
+                names: list[str] = []
+                seen: set[str] = set()
+                primary = ""
+                latest_iso_row = self._conn.execute(
+                    """
+                    SELECT date_iso FROM messages
+                    WHERE account_key=? AND folder=? AND sender_email=?
+                    ORDER BY timestamp DESC LIMIT 1
+                    """,
+                    (account_key, folder, email),
+                ).fetchone()
+                for name_row in name_rows:
+                    name = (name_row["display_name"] or "").strip()
+                    if name and name.lower() not in seen:
+                        seen.add(name.lower())
+                        names.append(name)
+                        if not primary:
+                            primary = name
+                latest = _parse_iso(latest_iso_row["date_iso"] if latest_iso_row else "")
+                groups.append(
+                    SenderGroup(
+                        email=email,
+                        display_name=primary,
+                        display_names=names,
+                        count=int(row["cnt"]),
+                        latest_date=latest,
+                        latest_timestamp=float(row["latest_ts"] or 0),
+                        size_bytes=int(row["total_size"] or 0),
+                    )
+                )
+        return groups
+
+    def subjects_by_sender(self, account_key: str, folder: str) -> dict[str, list[str]]:
+        mapping: dict[str, list[str]] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT sender_email, subject FROM messages
+                WHERE account_key=? AND folder=?
+                """,
+                (account_key, folder),
+            ).fetchall()
+        for row in rows:
+            mapping.setdefault(row["sender_email"], []).append(row["subject"] or "")
+        return mapping
+
+    def list_messages(
+        self,
+        account_key: str,
+        folder: str,
+        sender_emails: Optional[Sequence[str]] = None,
+        limit: Optional[int] = None,
+    ) -> list[SpamMessage]:
+        sql = """
+            SELECT msg_id, sender_email, display_name, subject, date_iso, timestamp, size_bytes
+            FROM messages
+            WHERE account_key=? AND folder=?
+        """
+        params: list[object] = [account_key, folder]
+        if sender_emails:
+            placeholders = ",".join("?" for _ in sender_emails)
+            sql += f" AND sender_email IN ({placeholders})"
+            params.extend(sender_emails)
+        sql += " ORDER BY timestamp DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        messages: list[SpamMessage] = []
+        for row in rows:
+            messages.append(
+                SpamMessage(
+                    msg_id=row["msg_id"],
+                    sender_email=row["sender_email"],
+                    display_name=row["display_name"] or "",
+                    subject=row["subject"] or "",
+                    date=_parse_iso(row["date_iso"]),
+                    date_raw=row["date_iso"] or "",
+                    size_bytes=int(row["size_bytes"] or 0),
+                )
+            )
+        return messages
+
+    def message_ids_for_senders(
+        self,
+        account_key: str,
+        folder: str,
+        sender_emails: Sequence[str],
+    ) -> list[str]:
+        if not sender_emails:
+            return []
+        placeholders = ",".join("?" for _ in sender_emails)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT msg_id FROM messages
+                WHERE account_key=? AND folder=? AND sender_email IN ({placeholders})
+                """,
+                [account_key, folder, *sender_emails],
+            ).fetchall()
+        return [row["msg_id"] for row in rows]
+
+    def total_size_bytes(
+        self,
+        account_key: str,
+        folder: str,
+        sender_emails: Optional[Sequence[str]] = None,
+        msg_ids: Optional[Sequence[str]] = None,
+    ) -> int:
+        sql = "SELECT COALESCE(SUM(size_bytes), 0) AS n FROM messages WHERE account_key=? AND folder=?"
+        params: list[object] = [account_key, folder]
+        if sender_emails:
+            placeholders = ",".join("?" for _ in sender_emails)
+            sql += f" AND sender_email IN ({placeholders})"
+            params.extend(sender_emails)
+        if msg_ids:
+            total = 0
+            with self._lock:
+                for start in range(0, len(msg_ids), 400):
+                    chunk = list(msg_ids[start : start + 400])
+                    placeholders = ",".join("?" for _ in chunk)
+                    row = self._conn.execute(
+                        sql + f" AND msg_id IN ({placeholders})",
+                        [*params, *chunk],
+                    ).fetchone()
+                    total += int(row["n"] if row else 0)
+            return total
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+        return int(row["n"] if row else 0)
+
+    def count_messages(self, account_key: str, folder: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM messages WHERE account_key=? AND folder=?",
+                (account_key, folder),
+            ).fetchone()
+        return int(row["n"] if row else 0)
+
+    def count_senders(self, account_key: str, folder: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(DISTINCT sender_email) AS n
+                FROM messages WHERE account_key=? AND folder=?
+                """,
+                (account_key, folder),
+            ).fetchone()
+        return int(row["n"] if row else 0)
+
+    def get_sync_state(self, account_key: str, folder: str) -> SyncState:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM sync_state WHERE account_key=? AND folder=?
+                """,
+                (account_key, folder),
+            ).fetchone()
+        if not row:
+            return SyncState(account_key=account_key, folder=folder, cursor=PageCursor())
+        cursor = PageCursor.from_storage(row["cursor"])
+        if row["next_page_token"]:
+            cursor.token = row["next_page_token"]
+        if row["oldest_uid"]:
+            cursor.oldest_uid = row["oldest_uid"]
+        if row["newest_uid"]:
+            cursor.newest_uid = row["newest_uid"]
+        cursor.complete = bool(row["complete"])
+        return SyncState(
+            account_key=account_key,
+            folder=folder,
+            cursor=cursor,
+            total_indexed=int(row["total_indexed"] or 0),
+            estimated_total=row["estimated_total"],
+            last_sync_time=row["last_sync_time"] or "",
+            complete=bool(row["complete"]),
+        )
+
+    def save_sync_state(
+        self,
+        account_key: str,
+        folder: str,
+        cursor: PageCursor,
+        estimated_total: Optional[int] = None,
+        complete: Optional[bool] = None,
+    ) -> SyncState:
+        now = datetime.now(timezone.utc).isoformat()
+        indexed = self.count_messages(account_key, folder)
+        is_complete = cursor.complete if complete is None else complete
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT estimated_total FROM sync_state WHERE account_key=? AND folder=?",
+                (account_key, folder),
+            ).fetchone()
+            estimate = estimated_total
+            if estimate is None and existing:
+                estimate = existing["estimated_total"]
+            self._conn.execute(
+                """
+                INSERT INTO sync_state (
+                    account_key, folder, cursor, next_page_token, oldest_uid, newest_uid,
+                    total_indexed, estimated_total, last_sync_time, complete
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_key, folder) DO UPDATE SET
+                    cursor=excluded.cursor,
+                    next_page_token=excluded.next_page_token,
+                    oldest_uid=excluded.oldest_uid,
+                    newest_uid=excluded.newest_uid,
+                    total_indexed=excluded.total_indexed,
+                    estimated_total=excluded.estimated_total,
+                    last_sync_time=excluded.last_sync_time,
+                    complete=excluded.complete
+                """,
+                (
+                    account_key,
+                    folder,
+                    cursor.to_storage(),
+                    cursor.token,
+                    cursor.oldest_uid,
+                    cursor.newest_uid,
+                    indexed,
+                    estimate,
+                    now,
+                    1 if is_complete else 0,
+                ),
+            )
+            self._conn.commit()
+        return self.get_sync_state(account_key, folder)
+
+    def known_ids(self, account_key: str, folder: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT msg_id FROM messages WHERE account_key=? AND folder=?",
+                (account_key, folder),
+            ).fetchall()
+        return {row["msg_id"] for row in rows}
+
+    def _refresh_indexed_count_locked(self, account_key: str, folder: str) -> None:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM messages WHERE account_key=? AND folder=?",
+            (account_key, folder),
+        ).fetchone()
+        count = int(row["n"] if row else 0)
+        self._conn.execute(
+            """
+            UPDATE sync_state SET total_indexed=?
+            WHERE account_key=? AND folder=?
+            """,
+            (count, account_key, folder),
+        )
+
+    def format_latest(self, group: SenderGroup) -> str:
+        return format_display_date(group.latest_date)

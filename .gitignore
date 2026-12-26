@@ -1,0 +1,46 @@
+# Secrets and local credentials
+.env
+.env.*
+credentials.json
+token.json
+**/credentials.json
+**/token.json
+client_secret*.json
+
+# Local SQLite header cache (never commit or zip)
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.sqlite-journal
+cache/
+.email-cleanup-tool/
+
+# PyInstaller / Windows build output
+.venv-build/
+*.spec.bak
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~

@@ -1,0 +1,698 @@
+"""Generic IMAP backend for Gmail and any other IMAP host (stdlib only)."""
+
+from __future__ import annotations
+
+import email
+import imaplib
+import re
+from email.message import Message
+from typing import Callable, Optional, Sequence
+
+from ..headers import decode_mime_header, parse_date_header, parse_from_header, snippet_from_text
+from ..models import (
+    DeleteMode,
+    DeleteResult,
+    FolderId,
+    IdPage,
+    PageCursor,
+    PageResult,
+    SpamMessage,
+)
+from ..queries import IMAP_DELETE_BATCH, IMAP_FETCH_CHUNK, chunk_ids, imap_from_search
+from .base import BackendError, CancelCallback, ProgressCallback, SpamBackend
+
+IMAP_HOST = "imap.gmail.com"
+IMAP_PORT = 993
+IMAP_STARTTLS_PORT = 143
+FETCH_CHUNK = IMAP_FETCH_CHUNK
+DELETE_BATCH = IMAP_DELETE_BATCH
+
+_UID_RE = re.compile(rb"UID (\d+)", re.IGNORECASE)
+_SIZE_RE = re.compile(rb"RFC822\.SIZE (\d+)", re.IGNORECASE)
+_MSGID_RE = re.compile(rb"X-GM-MSGID (\d+)", re.IGNORECASE)
+
+# RFC 6154 SPECIAL-USE plus common provider mailbox names.
+SPAM_FALLBACKS = (
+    "[Gmail]/Spam",
+    "[Google Mail]/Spam",
+    "[Gmail]/Spamverdacht",
+    "[Gmail]/Correo no deseado",
+    "Spam",
+    "Junk",
+    "Junk E-mail",
+    "Junk Email",
+    "Bulk Mail",
+    "Bulk",
+    "INBOX.Spam",
+    "INBOX.Junk",
+    "INBOX/Spam",
+    "INBOX/Junk",
+)
+TRASH_FALLBACKS = (
+    "[Gmail]/Trash",
+    "[Google Mail]/Trash",
+    "[Gmail]/Bin",
+    "[Gmail]/Papierkorb",
+    "[Gmail]/Papelera",
+    "Trash",
+    "Deleted Items",
+    "Deleted Messages",
+    "Deleted",
+    "Bin",
+    "INBOX.Trash",
+    "INBOX/Trash",
+)
+INBOX_FALLBACKS = ("INBOX", "Inbox")
+
+GMAIL_HOSTS = {"imap.gmail.com", "imap.googlemail.com"}
+
+IMAP_PRESETS = {
+    "Custom IMAP": {"host": "", "port": 993, "security": "ssl"},
+    "Gmail": {"host": "imap.gmail.com", "port": 993, "security": "ssl"},
+    "Outlook / Microsoft 365": {"host": "outlook.office365.com", "port": 993, "security": "ssl"},
+    "Yahoo Mail": {"host": "imap.mail.yahoo.com", "port": 993, "security": "ssl"},
+    "iCloud Mail": {"host": "imap.mail.me.com", "port": 993, "security": "ssl"},
+    "Fastmail": {"host": "imap.fastmail.com", "port": 993, "security": "ssl"},
+}
+
+
+def normalize_security(value: Optional[str]) -> str:
+    text = (value or "ssl").strip().lower().replace(" ", "")
+    if text in {"starttls", "tls", "imap+starttls"}:
+        return "starttls"
+    return "ssl"
+
+
+def _as_bytes(value: object) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace")
+    return bytes(value)  # type: ignore[arg-type]
+
+
+def parse_list_line(raw: object) -> tuple[str, str]:
+    """Return (flags, mailbox_name) from an IMAP LIST/XLIST line."""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    flags = ""
+    name = text
+    if "(" in text and ")" in text:
+        start = text.find("(")
+        end = text.find(")", start)
+        flags = text[start + 1 : end]
+        rest = text[end + 1 :].strip()
+        if rest.startswith('"') or rest.startswith("NIL") or rest[:1] in {"/", "."}:
+            parts = rest.split(" ", 1)
+            rest = parts[1] if len(parts) == 2 else rest
+        name = rest.strip().strip('"')
+    return flags, name
+
+
+def extract_plain_text(raw_message: bytes) -> str:
+    """Best-effort plain-text extraction from a full RFC822 payload."""
+    try:
+        parsed = email.message_from_bytes(raw_message)
+    except Exception:
+        return raw_message.decode("utf-8", errors="replace")
+    return _plain_from_message(parsed)
+
+
+def _plain_from_message(parsed: Message) -> str:
+    if parsed.is_multipart():
+        plain_parts: list[str] = []
+        html_parts: list[str] = []
+        for part in parsed.walk():
+            ctype = (part.get_content_type() or "").lower()
+            disp = str(part.get("Content-Disposition") or "").lower()
+            if "attachment" in disp:
+                continue
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                text = payload.decode(charset, errors="replace")
+            except LookupError:
+                text = payload.decode("utf-8", errors="replace")
+            if ctype == "text/plain":
+                plain_parts.append(text)
+            elif ctype == "text/html":
+                html_parts.append(text)
+        if plain_parts:
+            return "\n".join(plain_parts).strip()
+        if html_parts:
+            return _strip_html("\n".join(html_parts))
+        return ""
+    payload = parsed.get_payload(decode=True)
+    if payload is None:
+        raw = parsed.get_payload()
+        return str(raw or "")
+    charset = parsed.get_content_charset() or "utf-8"
+    try:
+        text = payload.decode(charset, errors="replace")
+    except LookupError:
+        text = payload.decode("utf-8", errors="replace")
+    if (parsed.get_content_type() or "").lower() == "text/html":
+        return _strip_html(text)
+    return text.strip()
+
+
+def _strip_html(html: str) -> str:
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", html)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    text = re.sub(r"&nbsp;", " ", text)
+    text = re.sub(r"&amp;", "&", text)
+    text = re.sub(r"&lt;", "<", text)
+    text = re.sub(r"&gt;", ">", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_header_bytes(header_bytes: bytes) -> dict[str, str]:
+    parsed = email.message_from_bytes(header_bytes or b"")
+    return {
+        "from": parsed.get("From", "") or "",
+        "subject": parsed.get("Subject", "") or "",
+        "date": parsed.get("Date", "") or "",
+    }
+
+
+def discover_special_folders(
+    listing: Sequence[object],
+    spam_override: Optional[str] = None,
+    trash_override: Optional[str] = None,
+) -> dict[str, str]:
+    """Pick Inbox / Spam / Trash names from LIST output.
+
+    RFC 6154 ``\\Junk`` and ``\\Trash`` win when present. Otherwise common
+    provider folder names are matched. Manual overrides always win.
+    """
+    parsed = [parse_list_line(item) for item in listing if item]
+    names = [name for _flags, name in parsed]
+
+    def find_by_flag(*flags: str) -> Optional[str]:
+        needles = [flag.lower() for flag in flags]
+        for mailbox_flags, name in parsed:
+            lowered = mailbox_flags.lower()
+            if any(needle in lowered for needle in needles):
+                return name
+        return None
+
+    def first_existing(candidates: Sequence[str]) -> Optional[str]:
+        lowered = {name.lower(): name for name in names}
+        for candidate in candidates:
+            if candidate.lower() in lowered:
+                return lowered[candidate.lower()]
+        return None
+
+    spam = (spam_override or "").strip() or find_by_flag("\\junk", "\\spam") or first_existing(SPAM_FALLBACKS)
+    trash = (trash_override or "").strip() or find_by_flag("\\trash") or first_existing(TRASH_FALLBACKS)
+    inbox = find_by_flag("\\inbox") or first_existing(INBOX_FALLBACKS) or "INBOX"
+    return {
+        "inbox": inbox,
+        "spam": spam or "Spam",
+        "trash": trash or "Trash",
+    }
+
+
+class ImapBackend(SpamBackend):
+    """IMAP client for any host that speaks IMAP over SSL/TLS or STARTTLS.
+
+    Listing fetches ``UID``, ``RFC822.SIZE``, and header fields only. Bodies
+    are loaded later with ``BODY.PEEK[]`` when the reading pane asks for them.
+    """
+
+    name = "IMAP (Any Email Host)"
+
+    def __init__(
+        self,
+        username: str = "",
+        password: str = "",
+        host: str = IMAP_HOST,
+        port: int = IMAP_PORT,
+        security: str = "ssl",
+        imap_factory: Optional[Callable[[], object]] = None,
+        spam_folder: Optional[str] = None,
+        trash_folder: Optional[str] = None,
+        email_address: Optional[str] = None,
+        app_password: Optional[str] = None,
+    ) -> None:
+        self.username = (username or email_address or "").strip()
+        self.email_address = self.username  # backwards-compatible attribute
+        self.host = (host or IMAP_HOST).strip() or IMAP_HOST
+        self.security = normalize_security(security)
+        self.port = int(port or (IMAP_STARTTLS_PORT if self.security == "starttls" else IMAP_PORT))
+        raw_password = password or app_password or ""
+        # Gmail App Passwords are often shown with spaces; other hosts keep them.
+        self._password = raw_password.replace(" ", "") if self.is_gmail_host() else raw_password.strip()
+        self._app_password = self._password
+        self._imap_factory = imap_factory
+        self.spam_folder_override = (spam_folder or "").strip() or None
+        self.trash_folder_override = (trash_folder or "").strip() or None
+        self._imap: Optional[object] = None
+        self._folder_names: dict[FolderId, str] = {}
+        self._trash_name: Optional[str] = None
+        self._selected: Optional[str] = None
+        self._capabilities: set[str] = set()
+
+    def is_gmail_host(self) -> bool:
+        return self.host.lower() in GMAIL_HOSTS
+
+    def is_gmail_account(self) -> bool:
+        if self.is_gmail_host():
+            return True
+        names = list(self._folder_names.values())
+        if self._trash_name:
+            names.append(self._trash_name)
+        return any("[gmail]" in (name or "").lower() or "[google mail]" in (name or "").lower() for name in names)
+
+    def connect(self) -> None:
+        if not self.username:
+            raise BackendError("Enter the IMAP username or email address.")
+        if not self._password:
+            raise BackendError("Enter the mailbox password or App Password.")
+        try:
+            client = self._open_client()
+            typ, _ = client.login(self.username, self._password)
+            if typ != "OK":
+                raise BackendError("IMAP login failed. Check the username and password.")
+            self._imap = client
+            self._load_capabilities()
+            self._discover_folders()
+        except BackendError:
+            self.disconnect()
+            raise
+        except imaplib.IMAP4.error as exc:
+            self.disconnect()
+            raise BackendError(
+                "Could not sign in over IMAP. Confirm IMAP is enabled and the password is correct."
+            ) from exc
+        except OSError as exc:
+            self.disconnect()
+            raise BackendError(f"Network error connecting to {self.host}:{self.port}.") from exc
+        except Exception as exc:
+            self.disconnect()
+            raise BackendError(
+                "Could not sign in over IMAP. Confirm the host, security mode, and password."
+            ) from exc
+
+    def _open_client(self):
+        if self._imap_factory:
+            client = self._imap_factory()
+        elif self.security == "starttls":
+            client = imaplib.IMAP4(self.host, self.port)
+        else:
+            client = imaplib.IMAP4_SSL(self.host, self.port)
+        if self.security == "starttls":
+            starttls = getattr(client, "starttls", None)
+            if callable(starttls):
+                starttls()
+        return client
+
+    def disconnect(self) -> None:
+        client = self._imap
+        self._imap = None
+        self._selected = None
+        if client is None:
+            return
+        try:
+            client.logout()
+        except Exception:
+            try:
+                client.shutdown()
+            except Exception:
+                pass
+
+    def is_connected(self) -> bool:
+        return self._imap is not None
+
+    def account_key(self) -> str:
+        return f"imap:{self.host.lower()}:{self.username.lower()}"
+
+    def account_label(self) -> str:
+        return f"{self.username} @ {self.host}"
+
+    def _client(self):
+        if self._imap is None:
+            raise BackendError("Not connected to the IMAP server.")
+        return self._imap
+
+    def _load_capabilities(self) -> None:
+        client = self._client()
+        caps: set[str] = set()
+        try:
+            typ, data = client.capability()
+            if typ == "OK" and data and data[0]:
+                raw = data[0]
+                text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+                caps = {token.upper() for token in text.replace("CAPABILITY", "").split()}
+        except Exception:
+            caps = set()
+        self._capabilities = caps
+
+    def _has_capability(self, name: str) -> bool:
+        return name.upper() in self._capabilities
+
+    def _list_mailboxes(self) -> list[object]:
+        client = self._client()
+        listing: list[object] = []
+        attempts = []
+        # RFC 6154 SPECIAL-USE, then ordinary LIST / Gmail XLIST.
+        if hasattr(client, "list"):
+            attempts.append(lambda: client.list('""', "*"))
+        if hasattr(client, "xlist"):
+            attempts.append(lambda: client.xlist('""', "*"))  # type: ignore[attr-defined]
+        attempts.append(lambda: client.list())
+        for attempt in attempts:
+            try:
+                typ, data = attempt()
+            except Exception:
+                continue
+            if typ == "OK" and data:
+                listing = list(data)
+                break
+        return listing
+
+    def _discover_folders(self) -> None:
+        found = discover_special_folders(
+            self._list_mailboxes(),
+            spam_override=self.spam_folder_override,
+            trash_override=self.trash_folder_override,
+        )
+        self._folder_names = {FolderId.SPAM: found["spam"], FolderId.INBOX: found["inbox"]}
+        self._trash_name = found["trash"]
+
+    def folder_name(self, folder: FolderId) -> str:
+        if folder not in self._folder_names:
+            self._discover_folders()
+        return self._folder_names[folder]
+
+    def _select(self, mailbox: str) -> int:
+        client = self._client()
+        typ, data = client.select(f'"{mailbox}"' if " " in mailbox or "/" in mailbox or "." in mailbox else mailbox)
+        if typ != "OK":
+            typ, data = client.select(f'"{mailbox}"')
+        if typ != "OK":
+            raise BackendError(f"Could not open IMAP folder {mailbox}.")
+        self._selected = mailbox
+        try:
+            return int(data[0])
+        except (TypeError, ValueError, IndexError):
+            return 0
+
+    def _uid_search(self, criteria: str) -> list[int]:
+        client = self._client()
+        typ, data = client.uid("SEARCH", None, criteria)
+        if typ != "OK" or not data or data[0] is None:
+            return []
+        raw = data[0]
+        text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+        return [int(token) for token in text.split() if token.isdigit()]
+
+    def fetch_page(
+        self,
+        folder: FolderId,
+        page_size: int,
+        cursor: Optional[PageCursor] = None,
+        progress: Optional[ProgressCallback] = None,
+        cancelled: Optional[CancelCallback] = None,
+        newer_than_uid: Optional[str] = None,
+    ) -> PageResult:
+        mailbox = self.folder_name(folder)
+        total = self._select(mailbox)
+        page_size = max(1, int(page_size))
+
+        if newer_than_uid and str(newer_than_uid).isdigit():
+            uids = self._uid_search(f"UID {int(newer_than_uid) + 1}:*")
+            uids = [uid for uid in uids if uid > int(newer_than_uid)]
+            uids.sort(reverse=True)
+            window = uids[:page_size]
+            complete = True
+            next_oldest = cursor.oldest_uid if cursor else None
+        else:
+            if cursor and cursor.oldest_uid and str(cursor.oldest_uid).isdigit():
+                uids = self._uid_search(f"UID 1:{int(cursor.oldest_uid) - 1}")
+            else:
+                uids = self._uid_search("ALL")
+            uids.sort(reverse=True)
+            window = uids[:page_size]
+            complete = len(uids) <= page_size
+            next_oldest = str(window[-1]) if window else (cursor.oldest_uid if cursor else None)
+
+        messages: list[SpamMessage] = []
+        for start in range(0, len(window), FETCH_CHUNK):
+            if cancelled and cancelled():
+                complete = False
+                break
+            chunk = window[start : start + FETCH_CHUNK]
+            messages.extend(self._fetch_headers(chunk))
+            if progress:
+                progress(f"Loaded {len(messages)} / {len(window)}...", len(messages), total or len(window))
+
+        newest = None
+        if window:
+            newest = str(max(window))
+        elif cursor:
+            newest = cursor.newest_uid
+        if newer_than_uid and cursor and cursor.newest_uid:
+            try:
+                newest = str(max(int(newest or 0), int(cursor.newest_uid)))
+            except ValueError:
+                pass
+
+        return PageResult(
+            messages=messages,
+            cursor=PageCursor(
+                oldest_uid=None if newer_than_uid else next_oldest,
+                newest_uid=newest or (cursor.newest_uid if cursor else None),
+                complete=complete and not (cancelled and cancelled()),
+            ),
+            estimated_total=total,
+            fetched_count=len(messages),
+        )
+
+    def _fetch_headers(self, uids: Sequence[int]) -> list[SpamMessage]:
+        if not uids:
+            return []
+        client = self._client()
+        uid_set = ",".join(str(uid) for uid in uids)
+        fetch_sets = ["(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"]
+        if self.is_gmail_account() or self._has_capability("X-GM-EXT-1"):
+            fetch_sets.insert(0, "(UID RFC822.SIZE X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+        data = None
+        typ = "NO"
+        for spec in fetch_sets:
+            try:
+                typ, data = client.uid("FETCH", uid_set, spec)
+            except Exception:
+                typ, data = "NO", None
+            if typ == "OK" and data:
+                break
+        if typ != "OK" or not data:
+            raise BackendError("IMAP FETCH for message headers failed.")
+        return self._parse_header_fetch(data)
+
+    def _parse_header_fetch(self, data: Sequence[object]) -> list[SpamMessage]:
+        messages: list[SpamMessage] = []
+        pending_meta = b""
+        for item in data:
+            if isinstance(item, tuple) and len(item) >= 2:
+                meta = _as_bytes(item[0])
+                header_bytes = _as_bytes(item[1]) if item[1] is not None else b""
+            elif isinstance(item, bytes):
+                pending_meta += item
+                continue
+            else:
+                continue
+            blob = pending_meta + meta
+            pending_meta = b""
+            uid_match = _UID_RE.search(blob)
+            if not uid_match:
+                continue
+            uid = uid_match.group(1).decode("ascii")
+            size_match = _SIZE_RE.search(blob)
+            size_bytes = int(size_match.group(1)) if size_match else 0
+            headers = parse_header_bytes(header_bytes)
+            display, sender = parse_from_header(headers["from"])
+            date_val, date_raw = parse_date_header(headers["date"])
+            messages.append(
+                SpamMessage(
+                    msg_id=uid,
+                    sender_email=sender,
+                    display_name=display,
+                    subject=decode_mime_header(headers["subject"]),
+                    date=date_val,
+                    date_raw=date_raw,
+                    from_raw=headers["from"],
+                    size_bytes=size_bytes,
+                )
+            )
+        return messages
+
+    def get_message_body(self, folder: FolderId, msg_id: str) -> str:
+        mailbox = self.folder_name(folder)
+        self._select(mailbox)
+        client = self._client()
+        typ, data = client.uid("FETCH", str(msg_id), "(BODY.PEEK[])")
+        if typ != "OK" or not data:
+            raise BackendError("Could not load the message body.")
+        raw = b""
+        for item in data:
+            if isinstance(item, tuple) and len(item) >= 2 and item[1]:
+                raw = _as_bytes(item[1])
+                break
+        if not raw:
+            return ""
+        text = extract_plain_text(raw)
+        return text or snippet_from_text(raw.decode("utf-8", errors="replace"))
+
+    def search_sender_ids(
+        self,
+        folder: FolderId,
+        sender_email: str,
+        page_size: int = 500,
+        cursor: Optional[PageCursor] = None,
+        cancelled: Optional[CancelCallback] = None,
+    ) -> IdPage:
+        mailbox = self.folder_name(folder)
+        self._select(mailbox)
+        uids = self._uid_search(imap_from_search(sender_email))
+        uids.sort(reverse=True)
+        offset = cursor.offset if cursor else 0
+        page_size = max(1, int(page_size))
+        window = [] if cancelled and cancelled() else uids[offset : offset + page_size]
+        next_offset = offset + len(window)
+        return IdPage(
+            ids=[str(uid) for uid in window],
+            cursor=PageCursor(offset=next_offset, complete=next_offset >= len(uids)),
+            estimated_total=len(uids),
+        )
+
+    def delete_ids(
+        self,
+        folder: FolderId,
+        msg_ids: Sequence[str],
+        mode: DeleteMode,
+        progress: Optional[ProgressCallback] = None,
+        cancelled: Optional[CancelCallback] = None,
+    ) -> DeleteResult:
+        ids = [str(msg_id) for msg_id in dict.fromkeys(msg_ids)]
+        result = DeleteResult(requested=len(ids))
+        if not ids:
+            return result
+        mailbox = self.folder_name(folder)
+        trash = self._trash_name or "Trash"
+        processed = 0
+        for batch in chunk_ids(ids, DELETE_BATCH):
+            if cancelled and cancelled():
+                result.errors.append("Deletion cancelled.")
+                break
+            try:
+                if mode is DeleteMode.TRASH:
+                    self._move_to_trash(mailbox, trash, batch)
+                else:
+                    self._permanent_delete(mailbox, trash, batch)
+                result.deleted += len(batch)
+                result.deleted_ids.extend(batch)
+            except Exception as exc:
+                result.errors.append(f"Batch starting at {batch[0]} failed: {exc}")
+            processed += len(batch)
+            if progress:
+                progress(f"Deleted {min(processed, len(ids))} / {len(ids)}...", processed, len(ids))
+        return result
+
+    def _uid_store_deleted(self, uid_set: str) -> None:
+        client = self._client()
+        typ, _ = client.uid("STORE", uid_set, "+FLAGS", r"(\Deleted)")
+        if typ != "OK":
+            raise BackendError("IMAP STORE \\Deleted failed.")
+        try:
+            client.expunge()
+        except Exception:
+            client.uid("EXPUNGE", uid_set)
+
+    def _move_to_trash(self, mailbox: str, trash: str, uids: Sequence[str]) -> None:
+        self._select(mailbox)
+        client = self._client()
+        uid_set = ",".join(uids)
+        if self._has_capability("MOVE"):
+            try:
+                typ, _ = client.uid("MOVE", uid_set, f'"{trash}"')
+                if typ == "OK":
+                    return
+            except Exception:
+                pass
+        typ, _ = client.uid("COPY", uid_set, f'"{trash}"')
+        if typ != "OK":
+            raise BackendError(f"Could not copy messages to {trash}.")
+        self._uid_store_deleted(uid_set)
+
+    def _permanent_delete(self, mailbox: str, trash: str, uids: Sequence[str]) -> None:
+        if self.is_gmail_account():
+            # Gmail IMAP: expunging a label folder often only archives the mail.
+            # Move to Trash, then expunge from Trash so All Mail does not keep a copy.
+            gm_ids = self._gm_msgids(mailbox, uids)
+            self._move_to_trash(mailbox, trash, uids)
+            self._select(trash)
+            trash_uids: list[str] = []
+            if gm_ids:
+                for gm_id in gm_ids:
+                    found = self._uid_search(f"X-GM-MSGID {gm_id}")
+                    trash_uids.extend(str(uid) for uid in found)
+            if not trash_uids:
+                all_trash = self._uid_search("ALL")
+                all_trash.sort(reverse=True)
+                trash_uids = [str(uid) for uid in all_trash[: len(uids)]]
+            if trash_uids:
+                self._uid_store_deleted(",".join(trash_uids))
+            return
+        self._select(mailbox)
+        self._uid_store_deleted(",".join(uids))
+
+    def _gm_msgids(self, mailbox: str, uids: Sequence[str]) -> list[str]:
+        self._select(mailbox)
+        client = self._client()
+        try:
+            typ, data = client.uid("FETCH", ",".join(uids), "(UID X-GM-MSGID)")
+        except Exception:
+            return []
+        if typ != "OK" or not data:
+            return []
+        ids: list[str] = []
+        for item in data:
+            blob = b""
+            if isinstance(item, tuple):
+                blob = _as_bytes(item[0])
+            elif isinstance(item, bytes):
+                blob = item
+            match = _MSGID_RE.search(blob)
+            if match:
+                ids.append(match.group(1).decode("ascii"))
+        return ids
+
+
+class ImapGmailBackend(ImapBackend):
+    """Backwards-compatible Gmail-oriented constructor for ``ImapBackend``."""
+
+    def __init__(
+        self,
+        email_address: str = "",
+        app_password: str = "",
+        imap_factory: Optional[Callable[[], object]] = None,
+        host: str = IMAP_HOST,
+        port: int = IMAP_PORT,
+        security: str = "ssl",
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        spam_folder: Optional[str] = None,
+        trash_folder: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            username=username or email_address,
+            password=password or app_password,
+            host=host,
+            port=port,
+            security=security,
+            imap_factory=imap_factory,
+            spam_folder=spam_folder,
+            trash_folder=trash_folder,
+        )

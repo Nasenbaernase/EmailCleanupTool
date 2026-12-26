@@ -1,0 +1,701 @@
+"""Classic three-pane desktop mail client UI."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import tkinter as tk
+from tkinter import messagebox, ttk
+from typing import Optional
+
+from ..backends.base import MissingOAuthDependencies, oauth_packages_available
+from ..backends.demo import DemoBackend
+from ..backends.gmail_api import GmailApiBackend
+from ..backends.imap import ImapBackend
+from ..controller import SpamCleanerController
+from ..headers import format_display_date, format_message_size, format_size_mb
+from ..models import (
+    DEFAULT_PAGE_SIZE,
+    DeleteMode,
+    DeleteScope,
+    FolderId,
+    SortKey,
+)
+from .dialogs import ConnectionDialog, DeleteConfirmDialog, confirm_exact_delete
+from .styles import COLORS, apply_style
+
+ALL_SENDERS_IID = "__all_senders__"
+
+
+class SpamCleanerApp:
+    """Classic three-pane mail client: senders | messages | reading pane.
+
+    Network work runs on a daemon thread. Progress and completion are posted
+    to a queue and applied on the Tk thread in ``_poll_queue``.
+    """
+
+    def __init__(self, root: tk.Tk, controller: Optional[SpamCleanerController] = None) -> None:
+        self.root = root
+        self.controller = controller or SpamCleanerController()
+        self.root.title("Email Cleanup Tool")
+        self.root.geometry("1280x800")
+        self.root.minsize(960, 640)
+        apply_style(self.root)
+
+        self._ui_queue: queue.Queue = queue.Queue()
+        self._worker: Optional[threading.Thread] = None
+        self._cancel = threading.Event()
+        self._busy = False
+        self._selected_message_id: Optional[str] = None
+        self._body_cache: dict[str, str] = {}
+
+        self.folder_var = tk.StringVar(value="Inbox")
+        self.page_size_var = tk.StringVar(value=str(DEFAULT_PAGE_SIZE))
+        self.search_var = tk.StringVar()
+        self.sort_var = tk.StringVar(value="Highest email count")
+        self.delete_mode_var = tk.StringVar(value=DeleteMode.TRASH.label)
+        self.status_var = tk.StringVar(value="Not connected")
+        self.progress_var = tk.StringVar(value="")
+
+        self._build_toolbar()
+        self._build_panes()
+        self._build_status()
+        self._bind_shortcuts()
+        self.search_var.trace_add("write", lambda *_: self.refresh_views())
+        self.root.after(80, self._poll_queue)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._set_busy(False)
+        self._update_status()
+
+    # ------------------------------------------------------------------ UI
+    def _build_toolbar(self) -> None:
+        bar = ttk.Frame(self.root, style="Toolbar.TFrame", padding=(8, 6))
+        bar.pack(side="top", fill="x")
+
+        self.btn_connect = ttk.Button(bar, text="Connect / Account", command=self.open_connect_dialog)
+        self.btn_refresh = ttk.Button(bar, text="Refresh", command=self.refresh_new_mail)
+        self.btn_load_more = ttk.Button(bar, text="Load More", command=self.load_more)
+        self.btn_preload = ttk.Button(bar, text="Pre-load Index", command=self.preload_index)
+        self.btn_stop = ttk.Button(bar, text="Stop / Cancel", command=self.cancel_work)
+        self.btn_delete = ttk.Button(bar, text="Delete All from Sender(s)", command=self.delete_selected)
+
+        for widget in (
+            self.btn_connect,
+            self.btn_refresh,
+            self.btn_load_more,
+            self.btn_preload,
+            self.btn_stop,
+            self.btn_delete,
+        ):
+            widget.pack(side="left", padx=(0, 6))
+
+        ttk.Label(bar, text="Delete:", style="Toolbar.TLabel").pack(side="left", padx=(8, 4))
+        self.delete_mode = ttk.Combobox(
+            bar,
+            textvariable=self.delete_mode_var,
+            values=(DeleteMode.TRASH.label, DeleteMode.PERMANENT.label),
+            state="readonly",
+            width=32,
+        )
+        self.delete_mode.pack(side="left")
+
+        ttk.Label(bar, text="Folder:", style="Toolbar.TLabel").pack(side="left", padx=(10, 4))
+        folder = ttk.Combobox(
+            bar,
+            textvariable=self.folder_var,
+            values=("Inbox", "Spam"),
+            state="readonly",
+            width=8,
+        )
+        folder.pack(side="left")
+        folder.bind("<<ComboboxSelected>>", lambda _e: self._on_folder_changed())
+
+        ttk.Label(bar, text="Headers:", style="Toolbar.TLabel").pack(side="left", padx=(10, 4))
+        self.page_size_entry = ttk.Entry(bar, textvariable=self.page_size_var, width=7)
+        self.page_size_entry.pack(side="left")
+        self.page_size_entry.bind("<Return>", lambda _e: self.apply_header_limit())
+        self.btn_header_ok = ttk.Button(bar, text="OK", width=4, command=self.apply_header_limit)
+        self.btn_header_ok.pack(side="left", padx=(4, 0))
+
+        search_wrap = ttk.Frame(bar, style="Toolbar.TFrame")
+        search_wrap.pack(side="right")
+        ttk.Label(search_wrap, text="Quick Filter:", style="Toolbar.TLabel").pack(side="left", padx=(0, 4))
+        self.search_entry = ttk.Entry(search_wrap, textvariable=self.search_var, width=28)
+        self.search_entry.pack(side="left")
+
+        filter_bar = ttk.Frame(self.root, padding=(8, 4))
+        filter_bar.pack(side="top", fill="x")
+        ttk.Label(filter_bar, text="Sort senders:").pack(side="left")
+        sort = ttk.Combobox(
+            filter_bar,
+            textvariable=self.sort_var,
+            values=(
+                "Highest email count",
+                "Largest size (MB)",
+                "Most recent date",
+                "Sender name (A–Z)",
+            ),
+            state="readonly",
+            width=24,
+        )
+        sort.pack(side="left", padx=(6, 12))
+        sort.bind("<<ComboboxSelected>>", lambda _e: self._on_sort_changed())
+        ttk.Label(
+            filter_bar,
+            text="Counts and sizes reflect headers indexed so far. Use Pre-load Index for a full mailbox.",
+            style="Muted.TLabel",
+        ).pack(side="left")
+
+    def _build_panes(self) -> None:
+        outer = ttk.PanedWindow(self.root, orient="horizontal")
+        outer.pack(fill="both", expand=True, padx=6, pady=(0, 4))
+
+        left = ttk.Frame(outer)
+        right = ttk.PanedWindow(outer, orient="vertical")
+        outer.add(left, weight=1)
+        outer.add(right, weight=3)
+
+        ttk.Label(left, text="Senders", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=4, pady=(2, 4))
+        sender_wrap = ttk.Frame(left)
+        sender_wrap.pack(fill="both", expand=True)
+        columns = ("email", "name", "count", "size", "date")
+        self.sender_tree = ttk.Treeview(
+            sender_wrap,
+            columns=columns,
+            show="headings",
+            selectmode="extended",
+        )
+        headings = {
+            "email": "Sender Email",
+            "name": "Display Name",
+            "count": "Count",
+            "size": "Size (MB)",
+            "date": "Latest Date",
+        }
+        widths = {"email": 180, "name": 130, "count": 60, "size": 90, "date": 120}
+        for col in columns:
+            self.sender_tree.heading(col, text=headings[col], command=lambda c=col: self._sort_senders_by_column(c))
+            self.sender_tree.column(col, width=widths[col], stretch=col in {"email", "name"})
+        sender_scroll = ttk.Scrollbar(sender_wrap, orient="vertical", command=self.sender_tree.yview)
+        self.sender_tree.configure(yscrollcommand=sender_scroll.set)
+        self.sender_tree.pack(side="left", fill="both", expand=True)
+        sender_scroll.pack(side="right", fill="y")
+        self.sender_tree.tag_configure("odd", background=COLORS["pane"])
+        self.sender_tree.tag_configure("even", background=COLORS["stripe"])
+        self.sender_tree.tag_configure("all", background="#e8f0fe")
+        self.sender_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_sender_selected())
+
+        top_right = ttk.Frame(right)
+        bottom_right = ttk.Frame(right)
+        right.add(top_right, weight=2)
+        right.add(bottom_right, weight=2)
+
+        ttk.Label(top_right, text="Messages", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=4, pady=(2, 4))
+        msg_wrap = ttk.Frame(top_right)
+        msg_wrap.pack(fill="both", expand=True)
+        msg_cols = ("subject", "from", "date", "size")
+        self.message_tree = ttk.Treeview(msg_wrap, columns=msg_cols, show="headings", selectmode="browse")
+        msg_headings = {"subject": "Subject", "from": "From", "date": "Date", "size": "Size"}
+        msg_widths = {"subject": 360, "from": 220, "date": 140, "size": 90}
+        for col in msg_cols:
+            self.message_tree.heading(col, text=msg_headings[col], command=lambda c=col: self._sort_messages_by_column(c))
+            self.message_tree.column(col, width=msg_widths[col], stretch=col in {"subject", "from"})
+        msg_scroll = ttk.Scrollbar(msg_wrap, orient="vertical", command=self.message_tree.yview)
+        self.message_tree.configure(yscrollcommand=msg_scroll.set)
+        self.message_tree.pack(side="left", fill="both", expand=True)
+        msg_scroll.pack(side="right", fill="y")
+        self.message_tree.tag_configure("odd", background=COLORS["pane"])
+        self.message_tree.tag_configure("even", background=COLORS["stripe"])
+        self.message_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_message_selected())
+
+        header = ttk.Frame(bottom_right, padding=(8, 6))
+        header.pack(fill="x")
+        self.preview_subject = ttk.Label(header, text="Select a message to preview", style="Header.TLabel")
+        self.preview_subject.pack(anchor="w")
+        self.preview_from = ttk.Label(header, text="", style="Preview.TLabel")
+        self.preview_from.pack(anchor="w")
+        self.preview_date = ttk.Label(header, text="", style="PreviewMuted.TLabel")
+        self.preview_date.pack(anchor="w")
+        self.preview_size = ttk.Label(header, text="", style="PreviewMuted.TLabel")
+        self.preview_size.pack(anchor="w")
+
+        preview_wrap = ttk.Frame(bottom_right)
+        preview_wrap.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        self.preview_text = tk.Text(
+            preview_wrap,
+            wrap="word",
+            state="disabled",
+            relief="solid",
+            borderwidth=1,
+            font=("Segoe UI", 10),
+            background=COLORS["pane"],
+            foreground=COLORS["text"],
+        )
+        preview_scroll = ttk.Scrollbar(preview_wrap, orient="vertical", command=self.preview_text.yview)
+        self.preview_text.configure(yscrollcommand=preview_scroll.set)
+        self.preview_text.pack(side="left", fill="both", expand=True)
+        preview_scroll.pack(side="right", fill="y")
+
+    def _build_status(self) -> None:
+        bar = ttk.Frame(self.root, style="Status.TFrame", padding=(8, 4))
+        bar.pack(side="bottom", fill="x")
+        ttk.Label(bar, textvariable=self.status_var, style="Status.TLabel").pack(side="left")
+        ttk.Label(bar, textvariable=self.progress_var, style="Status.TLabel").pack(side="right")
+
+    def _bind_shortcuts(self) -> None:
+        self.root.bind("<F5>", lambda _e: self.refresh_new_mail())
+        self.root.bind("<Delete>", lambda _e: self.delete_selected())
+        self.root.bind("<Control-f>", lambda _e: self.search_entry.focus_set())
+        self.root.bind("<Control-F>", lambda _e: self.search_entry.focus_set())
+        self.root.bind("<Escape>", lambda _e: self.cancel_work())
+
+    # -------------------------------------------------------------- helpers
+    def _current_folder(self) -> FolderId:
+        return FolderId.INBOX if self.folder_var.get() == "Inbox" else FolderId.SPAM
+
+    def _current_delete_mode(self) -> DeleteMode:
+        if self.delete_mode_var.get().startswith("Permanently"):
+            return DeleteMode.PERMANENT
+        return DeleteMode.TRASH
+
+    def _sort_key_from_label(self) -> SortKey:
+        label = self.sort_var.get()
+        if label.startswith("Largest"):
+            return SortKey.SIZE_DESC
+        if label.startswith("Most recent"):
+            return SortKey.DATE_DESC
+        if label.startswith("Sender name"):
+            return SortKey.SENDER_ASC
+        return SortKey.COUNT_DESC
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        for button in (
+            self.btn_connect,
+            self.btn_refresh,
+            self.btn_load_more,
+            self.btn_preload,
+            self.btn_delete,
+        ):
+            button.configure(state=state)
+        self.btn_stop.configure(state="normal" if busy else "disabled")
+
+    def _update_status(self) -> None:
+        selected = self._selected_sender_emails()
+        messages = self.controller.cached_messages(selected or None)
+        self.status_var.set(
+            self.controller.status_summary(len(selected), len(messages) if selected else 0)
+        )
+
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self._ui_queue.get_nowait()
+                if kind == "progress":
+                    self.progress_var.set(payload)
+                elif kind == "done":
+                    self._set_busy(False)
+                    self.progress_var.set(payload or "")
+                    self.refresh_views()
+                elif kind == "error":
+                    self._set_busy(False)
+                    self.progress_var.set("")
+                    messagebox.showerror("Operation failed", str(payload), parent=self.root)
+                    self.refresh_views()
+                elif kind == "info":
+                    messagebox.showinfo("Email Cleanup Tool", str(payload), parent=self.root)
+                elif kind == "refresh":
+                    self.refresh_views()
+        except queue.Empty:
+            pass
+        self.root.after(80, self._poll_queue)
+
+    def _run_background(self, work, done_message: str = "") -> None:
+        if self._busy:
+            return
+        self._cancel.clear()
+        self._set_busy(True)
+        self.progress_var.set("Working…")
+
+        def runner() -> None:
+            try:
+                work()
+                self._ui_queue.put(("done", done_message))
+            except MissingOAuthDependencies as exc:
+                self._ui_queue.put(("error", str(exc)))
+            except Exception as exc:
+                self._ui_queue.put(("error", str(exc)))
+
+        self._worker = threading.Thread(target=runner, daemon=True)
+        self._worker.start()
+
+    def _progress(self, message: str, current: int, total: Optional[int]) -> None:
+        if total:
+            text = f"{message}" if "Loaded" in message or "/" in message else f"{message} ({current} / {total})"
+        else:
+            text = message
+        # Prefer the live "Loaded X / Y..." phrasing from backends.
+        if total and "Loaded" not in message:
+            text = f"Loaded {current} / {total}..."
+        self._ui_queue.put(("progress", text if "Loaded" in message or "/" in message else text))
+
+    def cancel_work(self) -> None:
+        if self._busy:
+            self._cancel.set()
+            self.progress_var.set("Stopping…")
+
+    # ----------------------------------------------------------- connection
+    def open_connect_dialog(self) -> None:
+        dialog = ConnectionDialog(self.root, initial_folder=self._current_folder())
+        self.root.wait_window(dialog)
+        if not dialog.result:
+            return
+        payload = dialog.result
+        self.folder_var.set(payload["folder"].label)
+        self.controller.folder = payload["folder"]
+
+        def work() -> None:
+            mode = payload["mode"]
+            if mode.startswith("Demo"):
+                backend = DemoBackend()
+            elif mode.startswith("IMAP"):
+                backend = ImapBackend(
+                    username=payload["username"],
+                    password=payload["password"],
+                    host=payload["host"],
+                    port=payload["port"],
+                    security=payload["security"],
+                    spam_folder=payload.get("spam_folder") or None,
+                    trash_folder=payload.get("trash_folder") or None,
+                )
+                payload["password"] = ""
+            else:
+                if not oauth_packages_available():
+                    raise MissingOAuthDependencies(
+                        "Gmail API (OAuth 2.0) needs optional packages.\n\n"
+                        "Demo Mode and IMAP still work.\n\n"
+                        "Install with:\n    pip install -r requirements-oauth.txt\n\n"
+                        "Then follow docs/GMAIL_OAUTH_SETUP.md."
+                    )
+                backend = GmailApiBackend(credentials_path=payload["credentials"])
+            self.controller.connect(backend)
+            # Instant cached view is marshaled after connect; then fetch a first page
+            # only when this folder has no indexed headers yet.
+            if self.controller.indexed_count() == 0:
+                self.controller.load_page(
+                    resume=False,
+                    progress=self._progress,
+                    cancelled=self._cancel.is_set,
+                )
+            self._ui_queue.put(("refresh", None))
+
+        self._run_background(work, "Connected")
+
+    def _on_folder_changed(self) -> None:
+        self.controller.folder = self._current_folder()
+        self.refresh_views()
+        if self.controller.backend and self.controller.indexed_count() == 0:
+            self.load_more()
+
+    def apply_header_limit(self) -> bool:
+        """Validate the Headers box and store the count. Does not start a download."""
+        raw = (self.page_size_var.get() or "").strip()
+        try:
+            value = int(raw)
+        except ValueError:
+            messagebox.showerror(
+                "Invalid header count",
+                "Enter a positive whole number of headers, for example 1000.",
+                parent=self.root,
+            )
+            return False
+        if value <= 0:
+            messagebox.showerror(
+                "Invalid header count",
+                "Enter a positive whole number of headers, for example 1000.",
+                parent=self.root,
+            )
+            return False
+        self.controller.page_size = value
+        self.page_size_var.set(str(value))
+        # Keep the confirmation visible; do not kick off Refresh or Load More.
+        self.status_var.set(f"Header limit set to {value}. Click Refresh to load.")
+        self.progress_var.set("")
+        return True
+
+    def _on_sort_changed(self) -> None:
+        self.controller.sort_key = self._sort_key_from_label()
+        self.refresh_views()
+
+    def refresh_new_mail(self) -> None:
+        """Load up to ``controller.page_size`` headers for the current folder."""
+        if not self.controller.backend:
+            messagebox.showinfo("Not connected", "Connect to a mailbox first.", parent=self.root)
+            return
+
+        def work() -> None:
+            # First load uses the configured header count. Later Refresh calls
+            # still fetch a page of that size: new mail if the index is complete,
+            # otherwise the next older window.
+            if self.controller.indexed_count() == 0:
+                self.controller.load_page(resume=False, progress=self._progress, cancelled=self._cancel.is_set)
+            else:
+                state = self.controller.sync_state()
+                if state and state.complete:
+                    self.controller.load_page(
+                        refresh_new=True, progress=self._progress, cancelled=self._cancel.is_set
+                    )
+                else:
+                    self.controller.load_page(
+                        resume=True, progress=self._progress, cancelled=self._cancel.is_set
+                    )
+
+        self._run_background(work, "Refreshed")
+
+    def load_more(self) -> None:
+        if not self.controller.backend:
+            messagebox.showinfo("Not connected", "Connect to a mailbox first.", parent=self.root)
+            return
+
+        def work() -> None:
+            self.controller.load_page(resume=True, progress=self._progress, cancelled=self._cancel.is_set)
+
+        self._run_background(work, "Page loaded")
+
+    def preload_index(self) -> None:
+        if not self.controller.backend:
+            messagebox.showinfo("Not connected", "Connect to a mailbox first.", parent=self.root)
+            return
+
+        def work() -> None:
+            self.controller.preload_until_complete(
+                progress=self._progress, cancelled=self._cancel.is_set
+            )
+
+        self._run_background(work, "Pre-load finished")
+
+    # --------------------------------------------------------------- views
+    def refresh_views(self) -> None:
+        self.controller.query = self.search_var.get()
+        self.controller.sort_key = self._sort_key_from_label()
+        selected = set(self.sender_tree.selection())
+        for item in self.sender_tree.get_children():
+            self.sender_tree.delete(item)
+
+        groups = self.controller.cached_sender_groups()
+        total_count = self.controller.indexed_count()
+        total_size = format_size_mb(self.controller.indexed_size_bytes())
+        self.sender_tree.insert(
+            "",
+            "end",
+            iid=ALL_SENDERS_IID,
+            values=("All Senders", "", str(total_count), total_size, ""),
+            tags=("all",),
+        )
+        for index, group in enumerate(groups):
+            tag = "even" if index % 2 else "odd"
+            self.sender_tree.insert(
+                "",
+                "end",
+                iid=group.email,
+                values=(
+                    group.email,
+                    group.display_name,
+                    str(group.count),
+                    format_size_mb(group.size_bytes),
+                    format_display_date(group.latest_date),
+                ),
+                tags=(tag,),
+            )
+        restore = [iid for iid in selected if self.sender_tree.exists(iid)]
+        if restore:
+            self.sender_tree.selection_set(restore)
+        elif self.sender_tree.exists(ALL_SENDERS_IID):
+            self.sender_tree.selection_set(ALL_SENDERS_IID)
+        self._reload_messages()
+        self._update_status()
+
+    def _selected_sender_emails(self) -> list[str]:
+        selected = list(self.sender_tree.selection())
+        if not selected or ALL_SENDERS_IID in selected:
+            return []
+        return [iid for iid in selected if iid != ALL_SENDERS_IID]
+
+    def _reload_messages(self) -> None:
+        for item in self.message_tree.get_children():
+            self.message_tree.delete(item)
+        senders = self._selected_sender_emails()
+        messages = self.controller.cached_messages(senders or None)
+        for index, message in enumerate(messages):
+            tag = "even" if index % 2 else "odd"
+            from_label = (
+                f"{message.display_name} <{message.sender_email}>"
+                if message.display_name
+                else message.sender_email
+            )
+            self.message_tree.insert(
+                "",
+                "end",
+                iid=message.msg_id,
+                values=(
+                    message.subject,
+                    from_label,
+                    format_display_date(message.date),
+                    format_message_size(message.size_bytes),
+                ),
+                tags=(tag,),
+            )
+
+    def _on_sender_selected(self) -> None:
+        self._reload_messages()
+        self._update_status()
+
+    def _on_message_selected(self) -> None:
+        selection = self.message_tree.selection()
+        if not selection:
+            return
+        msg_id = selection[0]
+        self._selected_message_id = msg_id
+        values = self.message_tree.item(msg_id, "values")
+        subject, from_label, date_label, size_label = values
+        self.preview_subject.configure(text=subject or "(no subject)")
+        self.preview_from.configure(text=f"From: {from_label}")
+        self.preview_date.configure(text=f"Date: {date_label}")
+        self.preview_size.configure(text=f"Size: {size_label}")
+        cached = self._body_cache.get(msg_id)
+        if cached is not None:
+            self._set_preview_body(cached)
+            return
+        self._set_preview_body("Loading message…")
+
+        def work() -> None:
+            body = self.controller.get_message_body(msg_id)
+            self._body_cache[msg_id] = body
+            self.root.after(0, lambda: self._apply_loaded_body(msg_id, body))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_loaded_body(self, msg_id: str, body: str) -> None:
+        if self._selected_message_id == msg_id:
+            self._set_preview_body(body or "(empty message)")
+
+    def _set_preview_body(self, text: str) -> None:
+        self.preview_text.configure(state="normal")
+        self.preview_text.delete("1.0", "end")
+        self.preview_text.insert("1.0", text)
+        self.preview_text.configure(state="disabled")
+
+    def _sort_senders_by_column(self, column: str) -> None:
+        mapping = {
+            "count": "Highest email count",
+            "size": "Largest size (MB)",
+            "date": "Most recent date",
+            "email": "Sender name (A–Z)",
+            "name": "Sender name (A–Z)",
+        }
+        self.sort_var.set(mapping.get(column, "Highest email count"))
+        self._on_sort_changed()
+
+    def _sort_messages_by_column(self, column: str) -> None:
+        if self.controller.message_sort_column == column:
+            self.controller.message_sort_desc = not self.controller.message_sort_desc
+        else:
+            self.controller.message_sort_column = column
+            self.controller.message_sort_desc = column in {"date", "size"}
+        self._reload_messages()
+
+    # -------------------------------------------------------------- delete
+    def delete_selected(self) -> None:
+        if not self.controller.backend:
+            messagebox.showinfo("Not connected", "Connect to a mailbox first.", parent=self.root)
+            return
+        senders = self._selected_sender_emails()
+        if not senders:
+            messagebox.showinfo(
+                "Select senders",
+                "Select one or more senders in the left pane. All Senders cannot be deleted in one step.",
+                parent=self.root,
+            )
+            return
+        mode = self._current_delete_mode()
+        loaded_ids = self.controller.loaded_ids_for_senders(senders)
+        loaded_bytes = self.controller.size_for_ids(loaded_ids)
+        dialog = DeleteConfirmDialog(
+            self.root,
+            senders=senders,
+            loaded_count=len(loaded_ids),
+            loaded_bytes=loaded_bytes,
+            folder_label=self.controller.folder.label,
+            mode=mode,
+        )
+        self.root.wait_window(dialog)
+        if dialog.result is None:
+            return
+        scope = dialog.result
+
+        def work() -> None:
+            ids = self.controller.resolve_delete_ids(
+                senders,
+                scope,
+                progress=self._progress,
+                cancelled=self._cancel.is_set,
+            )
+            size_bytes = self.controller.size_for_ids(ids)
+            # Server-side search may find messages that are not cached yet.
+            confirmed = {"ok": False}
+            done = threading.Event()
+
+            def ask() -> None:
+                confirmed["ok"] = confirm_exact_delete(
+                    self.root,
+                    senders,
+                    len(ids),
+                    size_bytes,
+                    mode,
+                    self.controller.folder.label,
+                )
+                done.set()
+
+            self.root.after(0, ask)
+            done.wait()
+            if not confirmed["ok"] or not ids:
+                return
+            if mode is DeleteMode.PERMANENT and isinstance(self.controller.backend, GmailApiBackend):
+                self.controller.backend.ensure_permanent_scope()
+            result = self.controller.delete_messages(
+                ids, mode, progress=self._progress, cancelled=self._cancel.is_set
+            )
+            summary = (
+                f"Deleted {result.deleted} of {result.requested} email(s) "
+                f"({format_size_mb(result.freed_bytes)})."
+            )
+            if result.errors:
+                summary += "\n\nErrors:\n" + "\n".join(result.errors)
+            self._ui_queue.put(("info", summary))
+
+        self._run_background(work, "Deletion finished")
+
+    def _on_close(self) -> None:
+        self._cancel.set()
+        try:
+            self.controller.close()
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+def launch_app() -> None:
+    root = tk.Tk()
+    SpamCleanerApp(root)
+    root.mainloop()
+
+
+def instantiate_for_smoke(withdraw: bool = True) -> tuple[tk.Tk, SpamCleanerApp]:
+    """Headless-safe helper used by tests."""
+    root = tk.Tk()
+    if withdraw:
+        root.withdraw()
+    app = SpamCleanerApp(root)
+    root.update_idletasks()
+    return root, app

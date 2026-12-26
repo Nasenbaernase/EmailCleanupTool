@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "email-cleanup-tool"
+version = "1.0.0"
+description = "Local desktop GUI to inspect Spam/Inbox by sender on Gmail or any IMAP host and bulk-delete messages."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Email Cleanup Tool contributors" }]
+dependencies = []
+
+[project.optional-dependencies]
+oauth = [
+    "google-api-python-client>=2.100.0",
+    "google-auth-oauthlib>=1.1.0",
+    "google-auth-httplib2>=0.1.1",
+]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+email-cleanup-tool = "email_cleanup_tool.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["email_cleanup_tool*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

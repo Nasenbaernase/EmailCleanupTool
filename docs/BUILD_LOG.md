@@ -1,0 +1,210 @@
+# Build log
+
+This log records how Email Cleanup Tool was built so the project can be walked through afterward.
+
+## Goal
+
+A local Python desktop GUI (`tkinter` / `ttk`) that groups Spam or Inbox by sender on Gmail or any IMAP host and bulk-deletes selected senders. Deliverable: source, tests, docs, and a git-tracked `.zip`. Not a web app.
+
+Later requirements added:
+
+- First-class Gmail API OAuth plus a beginner Cloud Console guide
+- Classic three-pane Outlook/Thunderbird layout
+- Large-mailbox paging, lazy bodies, server-side sender delete
+- SQLite header cache and CLI pre-loader
+- Per-sender and per-message sizes (`size_bytes`, UI in MB)
+- Offline unit tests and inline documentation
+- Windows PyInstaller spec and one-step `.exe` build script
+
+## Environment
+
+- OS: Linux
+- Python: 3.12.3
+- Tk: 8.6.14 (`python3-tk`)
+- pytest: 7.4.4
+
+Commands used to prepare the machine:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y python3-tk python3-pytest python3-venv
+python3 -c "import tkinter; print(tkinter.TkVersion)"
+```
+
+## Repository
+
+A new Origin draft repository was created for this project and cloned locally. Work was done on branch `cursor/gmail-spam-cleaner-e0c9`.
+
+## Design decisions
+
+1. **Stdlib GUI and IMAP.** `tkinter`, `imaplib`, `email`, and `sqlite3` keep Demo and IMAP usable with no pip install. Gmail API packages stay optional.
+2. **`SpamBackend` interface.** One GUI talks to Demo, IMAP, and Gmail API.
+3. **Header-only paging.** Listing never downloads full bodies. Page size defaults to 500.
+4. **SQLite cache.** Cached senders appear immediately on the next launch. Resume cursors support Load More and overnight `--preload`.
+5. **Server-side sender search.** Wiping a spammer from a huge Inbox does not require indexing every header first.
+6. **Exact bytes, MB in the UI.** `sizeEstimate` / `RFC822.SIZE` / demo sizes are stored as integers. Sender totals, status bar, and delete confirmation use MB.
+7. **Trash by default.** Permanent delete is labeled irreversible and, for OAuth, upgrades to `https://mail.google.com/`.
+8. **OAuth Browse button.** The connect dialog lets the user pick `credentials.json` instead of typing a path.
+9. **Secrets stay local.** Passwords are masked. `credentials.json`, `token.json`, and SQLite files are gitignored.
+
+## Files created
+
+### Package
+
+- `email_cleanup_tool/__init__.py`, `__main__.py`, `cli.py`
+- `models.py`, `headers.py`, `grouping.py`, `queries.py`, `paths.py`
+- `cache.py`, `controller.py`
+- `backends/base.py`, `demo.py`, `imap.py`, `imap_gmail.py`, `gmail_api.py`
+- `ui/app.py`, `dialogs.py`, `styles.py`
+
+### Launchers and packaging
+
+- `run.py`, `run.bat`, `run_windows.bat`, `run.sh`, `run.command`, `Email Cleanup Tool.pyw`
+- `packaging/email_cleanup_tool.spec` — windowed `EmailCleanupTool.exe`
+- `scripts/build_windows_exe.bat` — venv, OAuth packages, PyInstaller
+- `pyproject.toml`, `requirements.txt`, `requirements-dev.txt`, `requirements-oauth.txt`
+- `.gitignore`
+
+### Tests
+
+- `tests/test_headers.py` — MIME decode, normalization, MB/KB formatting
+- `tests/test_grouping.py` — counts, byte totals, sort, filter
+- `tests/test_cache.py` — schema, upsert, aggregation, cursor resume, delete cleanup
+- `tests/test_queries.py` — Gmail `q=` / label scope, Trash vs permanent bodies, IMAP `FROM`, 1,000-ID chunks
+- `tests/test_demo_backend.py` — demo listing, paging, lazy body, delete
+- `tests/test_imap_backend.py` — mocked `IMAP4_SSL`
+- `tests/test_generic_imap.py` — custom hosts, STARTTLS, folder discovery, MOVE vs COPY
+- `tests/test_gmail_api_backend.py` — mocked Gmail API, missing OAuth packages
+- `tests/test_controller.py` — cache-first paging, folder switch, deletion
+- `tests/test_gui_layout.py` — three-pane widgets, columns, toolbar, confirm dialog
+- `tests/test_cli.py` — `--preload` demo run
+- `tests/fakes.py` — offline IMAP and Gmail API fakes
+
+### Docs
+
+- `README.md`
+- `docs/GMAIL_OAUTH_SETUP.md`
+- `docs/ARCHITECTURE.md`
+- `docs/BUILD_LOG.md`
+
+## Implementation notes
+
+- Demo Spam dataset: 38 messages, 10 senders, mixed-case addresses, multiple display names, sizes from about 8 KB to 820 KB. A smaller Inbox dataset includes both spammy and ordinary senders.
+- IMAP folder discovery uses LIST flags (`\Spam`, `\Trash`, `\Inbox`) with `[Gmail]/Spam` fallbacks.
+- Gmail metadata fetch uses `format="metadata"` and `metadataHeaders=["From","Subject","Date"]`, reading `sizeEstimate` from the same response.
+- GUI workers marshal progress back to Tk through a queue. Delete confirmation is shown on the UI thread.
+
+## Windows packaging
+
+The user asked for a local Windows `.exe` build. Added:
+
+- `packaging/email_cleanup_tool.spec` targets a windowed (`console=False`) one-file `EmailCleanupTool.exe`. Hidden imports cover `tkinter` and, when installed, `googleapiclient` / `google_auth_oauthlib` so OAuth works in the bundled exe.
+- `scripts/build_windows_exe.bat` creates `.venv-build`, installs `requirements-oauth.txt` and `pyinstaller`, then runs `pyinstaller --clean --noconfirm packaging\email_cleanup_tool.spec` and prints `dist\EmailCleanupTool.exe`.
+- `run_windows.bat` starts the app with Python when an `.exe` is not needed.
+
+The `.exe` itself is built on the user's Windows machine; this Linux environment did not produce a Windows binary.
+
+## Test results
+
+```bash
+python3 -m pytest -q
+```
+
+Result: **44 passed**.
+
+GUI smoke check (Tk available on this machine):
+
+```bash
+python3 - <<'PY'
+from email_cleanup_tool.ui.app import instantiate_for_smoke
+from email_cleanup_tool.backends.demo import DemoBackend
+root, app = instantiate_for_smoke(withdraw=True)
+app.controller.connect(DemoBackend())
+app.controller.preload_until_complete()
+app.refresh_views()
+print(len(app.sender_tree.get_children()), app.status_var.get())
+root.destroy()
+PY
+```
+
+Demo preload indexed 38 Spam messages, 10 senders, about 3.49 MB.
+
+Live Gmail OAuth and live IMAP were not exercised here; those paths are covered with mocks. The live browser handshake is the only deferred end-to-end step.
+
+## Header count box and Refresh loading (2026-12-25)
+
+The user asked to speed up initial testing: choose how many headers to download, then click Refresh.
+
+### Changes
+
+- Replaced the page-size dropdown with `Headers: [ 1000 ] [ OK ]`.
+- Changed `DEFAULT_PAGE_SIZE` from 500 to **1000**. CLI `--page-size` default matches.
+- **OK** / Enter validates a positive integer, sets `controller.page_size`, and writes `Header limit set to N. Click Refresh to load.` It does **not** start a download.
+- **Refresh** loads up to the configured header count when connected.
+- Fixed `GmailApiBackend.fetch_page`: it previously did `page_size = max(1, min(int(page_size), 500))`, which clamped 1000 down to 500 *before* the multi-page `messages.list` loop. The method now keeps the requested count and still uses `maxResults=min(remaining, 500)` on each list call.
+- Confirmed `DemoBackend` and `ImapGmailBackend` already honor arbitrary positive counts such as 1000.
+
+### Commands and results
+
+```bash
+python3 -m pytest -q
+```
+
+Result: **51 passed**. New tests cover the default header count of 1000, the Headers Entry + OK button, OK without a backend fetch, invalid counts, Refresh loading with the configured count, Gmail API paging across multiple `messages.list` calls for `page_size=1000`, and Demo/IMAP honoring 1000.
+
+## Generic IMAP support and rename to Email Cleanup Tool (2026-12-25)
+
+The user asked the app to work with any IMAP host, then to rename the project so the branding is no longer Gmail-only.
+
+### Generic IMAP
+
+- Added `ImapBackend` with configurable host, port, `ssl` / `starttls`, username, and password.
+- Kept `ImapGmailBackend` as a backwards-compatible subclass.
+- `account_key()` is now `imap:<host>:<username_lower>`.
+- Folder discovery uses RFC 6154 `\Junk` / `\Trash`, then provider fallbacks, plus optional Spam/Trash overrides.
+- Move to Trash uses `UID MOVE` when `CAPABILITY` advertises `MOVE`; otherwise `COPY` + `\Deleted` + `EXPUNGE`.
+- Permanent delete uses the Gmail Trash-then-expunge path on Gmail, and standard `\Deleted` + `EXPUNGE` on other servers.
+- Connection Dialog mode is **IMAP (Any Email Host)** with provider presets and editable host/port/security/folder fields.
+- CLI `--preload --backend imap` accepts `--host`, `--port`, and `--security`.
+
+### Rename
+
+- Package `gmail_spam_cleaner` → `email_cleanup_tool`
+- Project / CLI name `email-cleanup-tool`
+- Window title **Email Cleanup Tool**
+- Data dir `email-cleanup-tool`, env vars `EMAIL_CLEANUP_TOOL_HOME` and `EMAIL_CLEANUP_TOOL_CACHE`
+- PyInstaller spec `packaging/email_cleanup_tool.spec` builds `dist\EmailCleanupTool.exe`
+- Deliverable zip `/opt/cursor/artifacts/email-cleanup-tool.zip`
+
+### Commands and results
+
+```bash
+python3 -m pytest -q
+```
+
+Result: **58 passed**. New tests cover custom IMAP hosts, SSL/TLS and STARTTLS, RFC 6154 folder discovery, UID MOVE versus COPY+EXPUNGE, Gmail versus standard permanent delete, cache key isolation, IMAP dialog presets, and CLI `--host` / `--port` / `--security`.
+
+## Default folder changed to Inbox (2026-12-25)
+
+The user asked the app to open on **Inbox** instead of Spam.
+
+- `SpamCleanerController.folder` now defaults to `FolderId.INBOX`.
+- The GUI toolbar and Connection Dialog start on **Inbox**. Spam stays in the folder dropdown.
+- CLI `--preload` defaults to `--folder INBOX`. `--folder SPAM` still works.
+- Tests that exercise the Spam dataset now select Spam explicitly. New tests assert the Inbox default in the controller, GUI, Connection Dialog, and CLI parser.
+
+```bash
+python3 -m pytest -q
+```
+
+Result: **60 passed**. New tests assert `FolderId.INBOX` as the controller, GUI, Connection Dialog, and CLI `--preload` default. Spam remains selectable.
+
+## Deliverable zip
+
+After commit:
+
+```bash
+git archive --format=zip --prefix=email-cleanup-tool/ -o /opt/cursor/artifacts/email-cleanup-tool.zip HEAD
+```
+
+The archive contains git-tracked files only. SQLite caches, `credentials.json`, and `token.json` are excluded.
