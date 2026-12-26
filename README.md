@@ -216,3 +216,5 @@ tests/                  Offline unit tests
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the threading model, cache, and large-mailbox design.
+
+<!-- GitHub push access verified on 2026-12-26 -->
