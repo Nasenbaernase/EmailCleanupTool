@@ -127,9 +127,9 @@ def test_search_trace_is_debounced(cache_path):
     started: list[int] = []
     original_start = app._start_background_view_refresh
 
-    def start_spy() -> None:
+    def start_spy(*, interactive: bool = False) -> None:
         started.append(1)
-        original_start()
+        original_start(interactive=interactive)
 
     app._start_background_view_refresh = start_spy  # type: ignore[method-assign]
     app.search_var.set("s")
@@ -311,6 +311,119 @@ def test_apply_view_model_does_not_mark_pending_just_because_busy(cache_path):
     model = app._compute_view_model(snapshot)
     app._apply_view_model(model, background=True)
     assert app._view_refresh_pending is False
+    root.destroy()
+    controller.close()
+
+
+def _pump(root, seconds: float = 1.0, done=None) -> None:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        root.update()
+        if done and done():
+            return
+        time.sleep(0.01)
+
+
+def test_repaint_selection_echo_does_not_bump_generation(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 20, 4)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    app.sender_tree.selection_set("sender00001@example.com")
+    app._on_sender_selected()
+    generation = app._view_generation
+    app.refresh_views()
+    _pump(root, 0.3)
+    assert app._view_generation == generation + 1
+    assert app.sender_tree.selection() == ("sender00001@example.com",)
+    root.destroy()
+    controller.close()
+
+
+def test_selecting_sender_during_background_filter_keeps_search(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 40, 4)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    original = controller.cached_sender_groups
+
+    def slow_groups(*args, **kwargs):
+        time.sleep(0.25)
+        return original(*args, **kwargs)
+
+    controller.cached_sender_groups = slow_groups  # type: ignore[method-assign]
+    app.search_var.set("sender00002")
+    app._start_interactive_view_refresh()
+    app.sender_tree.selection_set("sender00002@example.com")
+    app._on_sender_selected()
+    _pump(root, 2.0, done=lambda: not app._view_refresh_running and "sender00002" in app.controller.query)
+    assert app.controller.query == "sender00002"
+    emails = [
+        app.sender_tree.item(iid, "values")[0]
+        for iid in app.sender_tree.get_children()
+        if iid != "__all_senders__"
+    ]
+    assert emails == ["sender00002@example.com"]
+    root.destroy()
+    controller.close()
+
+
+def test_finished_load_refresh_keeps_adaptive_throttle(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    app = SpamCleanerApp(root, controller=controller)
+    app._busy = True
+    app._view_refresh_pending = True
+    app._last_view_refresh = time.monotonic()
+    app._last_refresh_duration = 1.0
+    started: list[int] = []
+    app._start_background_view_refresh = lambda **kwargs: started.append(1)  # type: ignore[method-assign]
+    app._finish_background_view_refresh()
+    assert started == []
+    assert app._view_refresh_pending is True
+    root.destroy()
+    controller.close()
+
+
+def test_interactive_search_stays_background_when_idle(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    app = SpamCleanerApp(root, controller=controller)
+    app._busy = False
+    app._view_refresh_running = True
+    app._interactive_refresh_pending = True
+    sync_calls: list[int] = []
+    background_calls: list[bool] = []
+    app.refresh_views = lambda: sync_calls.append(1)  # type: ignore[method-assign]
+    app._start_background_view_refresh = (  # type: ignore[method-assign]
+        lambda interactive=False: background_calls.append(interactive)
+    )
+    app._view_refresh_running = False
+    app._poll_queue()
+    assert sync_calls == []
+    assert background_calls == [True]
+    root.destroy()
+    controller.close()
+
+
+def test_message_sort_during_inflight_job_is_not_overwritten(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 30, 3)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    snapshot = app._view_snapshot()
+    snapshot["generation"] = app._view_generation
+    stale = app._compute_view_model(snapshot)
+    app._sort_messages_by_column("subject")
+    app._view_refresh_running = True
+    app._ui_queue.put(("views", stale))
+    app._poll_queue()
+    _pump(root, 1.5, done=lambda: not app._view_refresh_running)
+    subjects = [app.message_tree.item(iid, "values")[0] for iid in app.message_tree.get_children()]
+    assert subjects == sorted(subjects, key=str.lower, reverse=app.controller.message_sort_desc)
     root.destroy()
     controller.close()
 

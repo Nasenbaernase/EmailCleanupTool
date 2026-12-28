@@ -56,9 +56,11 @@ class SpamCleanerApp:
         self._last_view_refresh = 0.0
         self._last_refresh_duration = 0.0
         self._view_refresh_pending = False
+        self._interactive_refresh_pending = False
         self._view_refresh_running = False
         self._view_generation = 0
         self._suppress_sender_select = False
+        self._painted_selection: tuple[str, ...] = ()
         self._search_after: Optional[str] = None
 
         self.folder_var = tk.StringVar(value="Inbox")
@@ -324,7 +326,7 @@ class SpamCleanerApp:
 
     def _start_interactive_view_refresh(self) -> None:
         self._search_after = None
-        self._start_background_view_refresh()
+        self._start_background_view_refresh(interactive=True)
 
     def _apply_view_refresh(self, *, force: bool) -> None:
         now = time.monotonic()
@@ -337,7 +339,7 @@ class SpamCleanerApp:
             self._view_refresh_pending = True
             return
         if not force and self._busy:
-            self._start_background_view_refresh()
+            self._start_background_view_refresh(interactive=False)
             return
         started = time.monotonic()
         self.refresh_views()
@@ -402,11 +404,26 @@ class SpamCleanerApp:
             "query": snapshot["query"],
             "sort_key": snapshot["sort_key"],
             "folder": folder,
+            "message_sort_column": snapshot["message_sort_column"],
+            "message_sort_desc": snapshot["message_sort_desc"],
         }
 
-    def _start_background_view_refresh(self) -> None:
+    def _model_matches_ui(self, model: dict) -> bool:
+        folder = model.get("folder")
+        return (
+            (model.get("query") or "") == self.search_var.get()
+            and model.get("sort_key") == self._sort_key_from_label()
+            and folder == self.controller.folder
+            and model.get("message_sort_column") == self.controller.message_sort_column
+            and bool(model.get("message_sort_desc")) == bool(self.controller.message_sort_desc)
+        )
+
+    def _start_background_view_refresh(self, *, interactive: bool = False) -> None:
         if self._view_refresh_running:
-            self._view_refresh_pending = True
+            if interactive:
+                self._interactive_refresh_pending = True
+            else:
+                self._view_refresh_pending = True
             return
         self._view_refresh_running = True
         snapshot = self._view_snapshot()
@@ -425,13 +442,19 @@ class SpamCleanerApp:
 
     def _finish_background_view_refresh(self) -> None:
         self._view_refresh_running = False
-        if self._view_refresh_pending:
-            self._view_refresh_pending = False
-            self._start_background_view_refresh()
+        if self._interactive_refresh_pending:
+            self._interactive_refresh_pending = False
+            self._start_background_view_refresh(interactive=True)
+            return
+        # Load-driven refreshes stay on the adaptive throttle. The poll loop
+        # will start the next one when the interval has elapsed.
 
     def _apply_view_model(self, model: dict, *, background: bool = False) -> None:
-        if model.get("generation") != self._view_generation:
+        stale = model.get("generation") != self._view_generation or not self._model_matches_ui(model)
+        if stale:
             if background:
+                if not self._model_matches_ui(model):
+                    self._interactive_refresh_pending = True
                 self._finish_background_view_refresh()
             return
         started = time.monotonic()
@@ -469,6 +492,7 @@ class SpamCleanerApp:
                 self.sender_tree.selection_set(restore)
             elif self.sender_tree.exists(ALL_SENDERS_IID):
                 self.sender_tree.selection_set(ALL_SENDERS_IID)
+            self._painted_selection = tuple(self.sender_tree.selection())
         finally:
             self._suppress_sender_select = False
         self.controller.query = model.get("query") or ""
@@ -482,6 +506,8 @@ class SpamCleanerApp:
                 painted_senders or None,
                 query=model.get("query"),
                 folder=model.get("folder"),
+                order_column=model.get("message_sort_column"),
+                descending=model.get("message_sort_desc"),
             )
             status = self.controller.status_summary(
                 len(painted_senders),
@@ -531,6 +557,9 @@ class SpamCleanerApp:
             # Always paint the finished state, even if a throttled refresh
             # was skipped a moment earlier.
             self._apply_view_refresh(force=True)
+        elif self._interactive_refresh_pending and not self._view_refresh_running:
+            self._interactive_refresh_pending = False
+            self._start_background_view_refresh(interactive=True)
         elif saw_refresh or self._view_refresh_pending:
             self._apply_view_refresh(force=False)
         self.root.after(80, self._poll_queue)
@@ -761,9 +790,12 @@ class SpamCleanerApp:
         self._paint_messages(self.controller.cached_messages(senders or None))
 
     def _on_sender_selected(self) -> None:
-        if self._suppress_sender_select:
+        current = tuple(self.sender_tree.selection())
+        if self._suppress_sender_select or current == self._painted_selection:
+            # Tk delivers <<TreeviewSelect>> after paint. Ignore the echo from
+            # restoring the same selection.
             return
-        self._begin_view_generation()
+        self._painted_selection = current
         self._reload_messages()
         self._update_status()
 
