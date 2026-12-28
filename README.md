@@ -98,6 +98,8 @@ The app never downloads an entire 500,000-message Inbox at once.
 - When you connect again, cached senders appear immediately, then you can continue indexing.
 - Opening an existing SQLite cache upgrades it automatically. Headers already stored are kept.
 - While Pre-load Index is running, the status line still shows progress, and the sender list updates periodically instead of rebuilding after every 400-header chunk.
+- Later Load More / Pre-load pages ask IMAP for a small UID window, not every remaining message in the folder.
+- Quick Filter waits briefly after typing, then searches the local cache.
 - Gmail IMAP downloads headers and sizes only (`BODY.PEEK`), so messages are not marked read and bandwidth stays well below Gmail’s roughly 2,500 MB/day IMAP download limit for header indexing.
 
 To wipe a spammer you spotted in the newest page, choose **Find and delete ALL emails from the selected sender(s)** in the confirmation dialog. The app searches the server (`from:` / IMAP `FROM`) and deletes in batches, without downloading every header in the folder.

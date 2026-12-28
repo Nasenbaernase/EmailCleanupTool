@@ -354,3 +354,60 @@ After-fix timings on synthetic data, including a 500,000-message Inbox with 5,00
 Search is slower than a plain rebuild because Quick Filter also scans subjects. At 500,000 messages the full window rebuild is about 1.4 seconds, mostly the sender-list scan plus drawing 5,000 Treeview rows. That is slower than a small mailbox, and still usable; the old per-sender scan would not have finished a refresh at this size in any practical time.
 
 This work stays on `cursor/sender-list-refresh-perf-38c5` and is proposed as its own pull request on top of PR #3. It should land after PR #3, or be rebased onto `main` if PR #3 is merged first.
+
+## 500,000-message preload, search, and IMAP paging (2026-12-28)
+
+The owner asked for another pass before independent QA. The sender-list scan was already fast, but several other costs still grew with mailbox size.
+
+### What was still slow
+
+- Incremental refresh waited 0.4 s even when `refresh_views()` itself took about 1.4 s, and the timer started before the rebuild. During preload the Tk thread could stay busy almost continuously.
+- Quick Filter rebuilt sender groups on every keystroke. With no sender selected, a query loaded every header in the folder into Python.
+- After the first page, IMAP ran `UID SEARCH UID 1:<oldest-1>`, which returns every remaining UID. The `_uid_cache` key changed every page, so it never hit. A few hundred thousand UIDs can also exceed imaplib’s default 1,000,000-byte response line.
+- `load_page` called `known_ids()` for the whole folder on every page. At 500,000 messages that reread took about 0.41 s per page.
+- The first page fetched all N headers in one sequence `FETCH`.
+- Status summary used `COUNT(DISTINCT sender_email)` on every refresh. Sender-wide delete searched IMAP again for every 500-id slice of the same sender.
+
+### What changed
+
+- Refresh interval is `max(0.4 s, 2 × last rebuild time)`, measured after the rebuild finishes. While a load is running, the cache scan for an incremental refresh runs on a background thread; Tk only paints the result. Progress text still updates immediately, and the finished state is still painted at the end.
+- Sender groups are reused until the cache generation changes. Typing is debounced by 200 ms. Matching senders and messages are selected in SQLite with `LIKE`, then limited to the 2,000-row message window.
+- Later IMAP pages search a bounded UID window and widen it only when UIDs are sparse. The first page fetches sequence headers in chunks of 400 and saves each chunk as it arrives. imaplib’s line limit is raised as a safety net for a large sender wipe.
+- The cache keeps the known-id set in memory and updates it on insert and delete.
+- Status sender counts reuse the cached sender groups. `UID SEARCH FROM` results are reused while resolving all ids for one sender.
+
+Move to Trash remains the default, both confirmation dialogs remain, and generic IMAP uses the same paging path as Gmail Google sign-in.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **89 passed**. New tests cover bounded later-page searches, sparse UIDs, chunked first-page `FETCH`, reused known ids, reused sender groups, SQL Quick Filter, debounced typing, and a refresh interval that grows with the last rebuild.
+
+A fake IMAP Inbox with 500,000 messages and 5,000 senders was preloaded through `ImapBackend` and `SpamCleanerController.preload_until_complete()`:
+
+| Step | Result |
+| --- | --- |
+| Full preload | 500,000 indexed in 80.162 s, folder marked complete |
+| Later-page `UID SEARCH` commands | 499 |
+| Largest SEARCH reply | 1,000 UIDs, 6,999 bytes |
+| Header `FETCH` commands | 1,500 (400-header chunks) |
+| `known_ids` after preload | 0.000006 s |
+
+Interaction timings on that 500,000-message cache:
+
+| Step | Time |
+| --- | --- |
+| Full `refresh_views()` | 0.543 s |
+| Quick Filter refresh (`sender00042`, no sender selected) | 1.336 s |
+| Matching sender query | 0.463 s |
+| Matching message query | 0.451 s |
+| Select one sender | 0.202 s |
+| Resolve loaded delete ids for that sender | 0.000 s |
+| Save one 400-header chunk | 0.003 s |
+
+The Quick Filter still scans subject text in SQLite, so it is slower than an unfiltered refresh. It no longer builds 500,000 Python message objects. Painting 5,000 sender rows remains part of the unfiltered refresh cost.
+
+PR #3 was not modified. This follow-up stays on PR #4.

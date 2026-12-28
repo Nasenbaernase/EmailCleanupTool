@@ -51,7 +51,7 @@ A 500,000-message Inbox is never downloaded in one shot.
 The default folder is **Inbox**. Spam remains selectable in the toolbar dropdown and with CLI `--folder SPAM`.
 
 1. **Header count** defaults to 1000. The toolbar Headers box + OK stores any positive integer; OK does not download. Refresh then loads up to that many headers.
-2. **IMAP / Gmail Google sign-in** selects the folder, then loads the newest page with a sequence `FETCH` of the last N messages so a 500,000-message mailbox does not need `UID SEARCH ALL` for the first page. Later pages use a UID window older than the saved oldest UID. Headers are fetched in chunks of 400 with `RFC822.SIZE` and `BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]`. Consecutive UIDs are collapsed into ranges.
+2. **IMAP / Gmail Google sign-in** selects the folder, then loads the newest page with sequence `FETCH` of the last N messages, in chunks of 400, so a 500,000-message mailbox does not need `UID SEARCH ALL` for the first page. Later pages search a bounded UID window older than the saved oldest UID and grow that window only when UIDs are sparse. Headers are fetched in chunks of 400 with `RFC822.SIZE` and `BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]`. Consecutive UIDs are collapsed into ranges.
 3. **Dropped connections** reconnect and retry the current command. Gmail IMAP OAuth sessions last about as long as the access token (usually an hour); the backend refreshes the token and signs in again.
 4. **Load More** resumes from the saved cursor. **Stop / Cancel** sets a threading event. Headers are written to SQLite as each chunk arrives, and resume skips UIDs already cached without skipping unfetched messages or marking the folder complete early.
 5. **Bodies** stay on the server until a message is selected in the reading pane.
@@ -70,7 +70,7 @@ Tables:
 
 On connect, the GUI paints cached distinct senders immediately, then the user can Refresh, Load More, or Pre-load. Deletes remove the matching `msg_id` rows so counts and MB totals drop at once.
 
-Sender totals are built with one newest-first scan of the current folder. Opening an older cache adds `idx_messages_sender_timestamp` on `(account_key, folder, sender_email, timestamp DESC)` and keeps every stored header. During Pre-load, chunk saves still update progress immediately, but full pane rebuilds are coalesced and throttled so a 500,000-message index does not queue hundreds of redundant refreshes. The finished state is always painted when the load ends.
+Sender totals are built with one newest-first scan of the current folder and reused until the cache changes. Opening an older cache adds `idx_messages_sender_timestamp` on `(account_key, folder, sender_email, timestamp DESC)` and keeps every stored header. Cached message ids are kept in memory after the first load so each later page does not reread the whole folder. Quick Filter asks SQLite for matching senders and messages instead of building every header in Python. During Pre-load, chunk saves still update progress immediately, but full pane rebuilds are coalesced, wait for at least twice the last rebuild time, and do the cache scan off the Tk thread. The finished state is always painted when the load ends.
 
 `--preload` uses the same cache and checkpoints on Ctrl+C.
 
