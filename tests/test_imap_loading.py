@@ -165,6 +165,59 @@ def test_sparse_uids_still_page_without_search_all():
     backend.disconnect()
 
 
+def test_refresh_new_mail_empty_result_does_not_reload_newest_page():
+    fake = FakeIMAP(_many(4))
+    backend = ImapBackend(
+        username="user@gmail.com",
+        password="app-password",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    first = backend.fetch_page(FolderId.SPAM, page_size=4)
+    assert first.cursor.newest_uid == "4"
+    refreshed = backend.fetch_page(
+        FolderId.SPAM,
+        page_size=4,
+        cursor=first.cursor,
+        newer_than_uid=first.cursor.newest_uid,
+    )
+    assert refreshed.messages == []
+    assert refreshed.cursor.complete is True
+    backend.disconnect()
+
+
+def test_highest_uid_falls_back_when_sequence_fetch_fails():
+    fake = FakeIMAP(_many(5))
+    original_fetch = fake.fetch
+
+    def flaky_fetch(message_set, spec):
+        if spec == "(UID)":
+            raise OSError("socket error: connection reset")
+        return original_fetch(message_set, spec)
+
+    fake.fetch = flaky_fetch  # type: ignore[method-assign]
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.example.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    first = backend.fetch_page(FolderId.SPAM, page_size=3)
+    fake.messages.append(
+        FakeImapMessage(6, "New <new@example.com>", "New", "Sat, 20 Dec 2026 10:00:00 +0000", 100, "b", 2006)
+    )
+    fake._rebuild_index()
+    refreshed = backend.fetch_page(
+        FolderId.SPAM,
+        page_size=3,
+        cursor=first.cursor,
+        newer_than_uid=first.cursor.newest_uid,
+    )
+    assert [m.msg_id for m in refreshed.messages] == ["6"]
+    backend.disconnect()
+
+
 def test_delete_reconnect_reselects_source_folder():
     fake = FakeIMAP(_many(3))
     backend = ImapBackend(

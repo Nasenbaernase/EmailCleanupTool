@@ -105,6 +105,17 @@ class FakeIMAP:
     def xlist(self, *args, **kwargs):
         return self.list(*args, **kwargs)
 
+    def status(self, mailbox, names):
+        self._maybe_drop()
+        name = str(mailbox).strip('"')
+        self.commands.append(("STATUS", name, names))
+        previous = self.selected
+        self.selected = name
+        uids = [m.uid for m in self._in_selected()]
+        self.selected = previous
+        uidnext = (max(uids) + 1) if uids else 1
+        return "OK", [f"{name} (UIDNEXT {uidnext})".encode("ascii")]
+
     def select(self, mailbox):
         self._maybe_drop()
         name = mailbox.strip('"')

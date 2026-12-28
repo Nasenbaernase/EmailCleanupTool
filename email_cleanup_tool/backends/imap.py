@@ -588,10 +588,34 @@ class ImapBackend(SpamBackend):
         complete = reached_end and len(collected) <= page_size
         return window, complete
 
-    def _highest_uid(self, total: int) -> Optional[int]:
+    def _uidnext(self, mailbox: str) -> Optional[int]:
+        def _do_status():
+            client = self._client()
+            status = getattr(client, "status", None)
+            if not callable(status):
+                return None
+            quoted = f'"{mailbox}"' if " " in mailbox or "/" in mailbox or "." in mailbox else mailbox
+            typ, data = status(quoted, "(UIDNEXT)")
+            if typ != "OK" or not data or not data[0]:
+                typ, data = status(f'"{mailbox}"', "(UIDNEXT)")
+            if typ != "OK" or not data or not data[0]:
+                return None
+            raw = data[0]
+            text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+            match = re.search(r"UIDNEXT\s+(\d+)", text, re.IGNORECASE)
+            return int(match.group(1)) if match else None
+
+        try:
+            value = self._with_reconnect(_do_status)
+        except Exception:
+            return None
+        return int(value) if value else None
+
+    def _highest_uid(self, total: int, mailbox: Optional[str] = None) -> Optional[int]:
         if total <= 0:
             return None
-        try:
+
+        def _do_fetch():
             client = self._client()
             fetch = getattr(client, "fetch", None)
             if not callable(fetch):
@@ -608,8 +632,18 @@ class ImapBackend(SpamBackend):
                 match = _UID_RE.search(blob)
                 if match:
                     return int(match.group(1))
-        except Exception:
             return None
+
+        try:
+            found = self._with_reconnect(_do_fetch)
+            if found:
+                return int(found)
+        except Exception:
+            found = None
+        if mailbox:
+            uidnext = self._uidnext(mailbox)
+            if uidnext and uidnext > 1:
+                return uidnext - 1
         return None
 
     def fetch_page(
@@ -637,13 +671,25 @@ class ImapBackend(SpamBackend):
         cancelled_now = False
 
         if newer_than_uid and str(newer_than_uid).isdigit():
-            highest = self._highest_uid(total) or int(newer_than_uid)
-            window, _exhausted = self._uid_window(
-                int(newer_than_uid) + 1,
-                max(highest, int(newer_than_uid)),
-                page_size,
-                reverse=True,
-            )
+            highest = self._highest_uid(total, mailbox)
+            if highest is None:
+                # FETCH/UIDNEXT failed. Search only UIDs newer than the cursor.
+                found = [
+                    uid
+                    for uid in self._uid_search(f"UID {int(newer_than_uid) + 1}:*")
+                    if uid > int(newer_than_uid)
+                ]
+                found.sort(reverse=True)
+                window = found[:page_size]
+            elif highest <= int(newer_than_uid):
+                window = []
+            else:
+                window, _exhausted = self._uid_window(
+                    int(newer_than_uid) + 1,
+                    highest,
+                    page_size,
+                    reverse=True,
+                )
             complete = True
         elif cursor and cursor.oldest_uid and str(cursor.oldest_uid).isdigit():
             window, complete = self._uid_window(
@@ -686,8 +732,11 @@ class ImapBackend(SpamBackend):
             except Exception:
                 used_sequence_fetch = False
                 sequence_messages = []
-        if not window and not used_sequence_fetch:
-            highest = self._highest_uid(total)
+        initial_load = not newer_than_uid and not (
+            cursor and cursor.oldest_uid and str(cursor.oldest_uid).isdigit()
+        )
+        if not window and not used_sequence_fetch and initial_load:
+            highest = self._highest_uid(total, mailbox)
             if highest:
                 window, complete = self._uid_window(1, highest, page_size, reverse=True)
             else:
@@ -695,6 +744,10 @@ class ImapBackend(SpamBackend):
                 uids.sort(reverse=True)
                 window = uids[:page_size]
                 complete = len(uids) <= page_size
+        elif not window and not used_sequence_fetch:
+            # An empty new-mail or older-mail window is a finished empty page,
+            # not a reason to reload the newest messages from the top.
+            complete = True
 
         messages: list[SpamMessage] = []
         fetched_uids: list[int] = []
