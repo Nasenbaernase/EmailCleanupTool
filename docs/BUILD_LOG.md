@@ -295,3 +295,5 @@ Refresh for new mail and sender search already used live `UID SEARCH`, not `_uid
 ```bash
 python3 -m pytest -q
 ```
+
+Result: **74 passed**. New tests cover revoked refresh-token fallback, near-expiry refresh, connect-error sanitizing, UID-cache invalidation, and delete reconnect folder selection.
