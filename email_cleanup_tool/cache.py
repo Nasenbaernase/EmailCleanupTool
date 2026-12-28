@@ -65,9 +65,14 @@ def _parse_iso(value: str) -> Optional[datetime]:
         return None
 
 
+def _unicode_casefold(value: object) -> str:
+    """Unicode-aware case fold for Quick Filter. SQLite LOWER is ASCII-only."""
+    return str(value or "").casefold()
+
+
 def _like_needle(query: str) -> str:
     """Build a substring LIKE pattern and escape SQLite wildcards."""
-    text = (query or "").strip().lower()
+    text = (query or "").strip().casefold()
     text = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{text}%"
 
@@ -99,10 +104,12 @@ class HeaderCache:
         self.path = Path(path) if path else default_cache_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._read_lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.create_function("unicode_casefold", 1, _unicode_casefold)
         self._generation = 0
         self._known_ids: dict[tuple[str, str], set[str]] = {}
         with self._lock:
@@ -110,6 +117,12 @@ class HeaderCache:
             self._ensure_size_column_locked()
             self._ensure_indexes_locked()
             self._conn.commit()
+        # A second WAL connection lets long UI reads run without holding the
+        # write lock that preload uses for chunk saves.
+        self._read_conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._read_conn.row_factory = sqlite3.Row
+        self._read_conn.execute("PRAGMA query_only=ON")
+        self._read_conn.create_function("unicode_casefold", 1, _unicode_casefold)
 
     @property
     def generation(self) -> int:
@@ -140,6 +153,8 @@ class HeaderCache:
         )
 
     def close(self) -> None:
+        with self._read_lock:
+            self._read_conn.close()
         with self._lock:
             self._conn.close()
 
@@ -260,8 +275,8 @@ class HeaderCache:
         scanning the folder again for every address.
         """
         buckets: dict[str, dict] = {}
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_lock:
+            rows = self._read_conn.execute(
                 """
                 SELECT sender_email, display_name, date_iso, timestamp, size_bytes
                 FROM messages
@@ -313,15 +328,15 @@ class HeaderCache:
         if not needle:
             return set()
         pattern = _like_needle(needle)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_lock:
+            rows = self._read_conn.execute(
                 """
                 SELECT DISTINCT sender_email FROM messages
                 WHERE account_key=? AND folder=?
                   AND (
-                    LOWER(sender_email) LIKE ? ESCAPE '\\'
-                    OR LOWER(display_name) LIKE ? ESCAPE '\\'
-                    OR LOWER(subject) LIKE ? ESCAPE '\\'
+                    unicode_casefold(sender_email) LIKE ? ESCAPE '\\'
+                    OR unicode_casefold(display_name) LIKE ? ESCAPE '\\'
+                    OR unicode_casefold(subject) LIKE ? ESCAPE '\\'
                   )
                 """,
                 (account_key, folder, pattern, pattern, pattern),
@@ -330,8 +345,8 @@ class HeaderCache:
 
     def subjects_by_sender(self, account_key: str, folder: str) -> dict[str, list[str]]:
         mapping: dict[str, list[str]] = {}
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_lock:
+            rows = self._read_conn.execute(
                 """
                 SELECT sender_email, subject FROM messages
                 WHERE account_key=? AND folder=?
@@ -367,9 +382,9 @@ class HeaderCache:
             pattern = _like_needle(needle)
             sql += """
                 AND (
-                    LOWER(sender_email) LIKE ? ESCAPE '\\'
-                    OR LOWER(display_name) LIKE ? ESCAPE '\\'
-                    OR LOWER(subject) LIKE ? ESCAPE '\\'
+                    unicode_casefold(sender_email) LIKE ? ESCAPE '\\'
+                    OR unicode_casefold(display_name) LIKE ? ESCAPE '\\'
+                    OR unicode_casefold(subject) LIKE ? ESCAPE '\\'
                 )
             """
             params.extend([pattern, pattern, pattern])
@@ -377,8 +392,8 @@ class HeaderCache:
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
+        with self._read_lock:
+            rows = self._read_conn.execute(sql, params).fetchall()
         messages: list[SpamMessage] = []
         for row in rows:
             messages.append(
@@ -438,8 +453,8 @@ class HeaderCache:
                     ).fetchone()
                     total += int(row["n"] if row else 0)
             return total
-        with self._lock:
-            row = self._conn.execute(sql, params).fetchone()
+        with self._read_lock:
+            row = self._read_conn.execute(sql, params).fetchone()
         return int(row["n"] if row else 0)
 
     def count_messages(self, account_key: str, folder: str) -> int:
@@ -454,8 +469,8 @@ class HeaderCache:
         return int(row["n"] if row else 0)
 
     def count_senders(self, account_key: str, folder: str) -> int:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_lock:
+            row = self._read_conn.execute(
                 """
                 SELECT COUNT(DISTINCT sender_email) AS n
                 FROM messages WHERE account_key=? AND folder=?
@@ -465,8 +480,8 @@ class HeaderCache:
         return int(row["n"] if row else 0)
 
     def get_sync_state(self, account_key: str, folder: str) -> SyncState:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_lock:
+            row = self._read_conn.execute(
                 """
                 SELECT * FROM sync_state WHERE account_key=? AND folder=?
                 """,
