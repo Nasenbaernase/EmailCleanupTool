@@ -411,3 +411,36 @@ Interaction timings on that 500,000-message cache:
 The Quick Filter still scans subject text in SQLite, so it is slower than an unfiltered refresh. It no longer builds 500,000 Python message objects. Painting 5,000 sender rows remains part of the unfiltered refresh cost.
 
 PR #3 was not modified. This follow-up stays on PR #4.
+
+## Correctness fixes for background refresh, new mail, and Quick Filter (2026-12-28)
+
+The paging work scaled, but the background refresh and new-mail paths had correctness bugs. These fixes stay on PR #4. The Headers count box and OK button still never start a download; loading from the mailbox still happens when Refresh is clicked.
+
+### What was wrong
+
+- A background `views` result could arrive after a newer refresh, search, sort, folder change, or selection change, then paint stale rows and restore the old sender selection. Delete acts on the selected senders, so that was unsafe.
+- A synchronous paint cleared `_view_refresh_running` while a background job was still running, so two rebuilds could overlap.
+- The background thread wrote `controller.query` and sort fields, racing with the UI.
+- If Quick Filter hid the selected sender, the tree fell back to All Senders while messages and status still described the hidden sender.
+- Painting always marked another refresh pending while a load was busy, even when no new headers had been saved. Restoring the tree selection also fired `<<TreeviewSelect>>` and re-queried messages on the Tk thread.
+- Quick Filter still ran on the Tk thread, about 1.3 s at 500,000 messages. A long cache read also held the same lock preload uses for writes.
+- If `_highest_uid` failed during Refresh, the code treated the mailbox as having no new mail. An empty new-mail result then fell through and reloaded the newest page.
+- SQLite `LOWER()` only folds ASCII, so a Unicode query such as `ärger` could miss `Ärger`.
+
+### What changed
+
+- Every view computation carries a generation. Outdated results are discarded. Painting keeps the selection the user has at paint time, and messages/status follow that visible selection.
+- Only the finished background job clears the running flag. A new pending refresh is started only when another refresh was requested.
+- Background work reads an immutable snapshot and does not mutate controller query/sort fields.
+- Quick Filter now runs in the background with the same stale-result protection.
+- Cache reads use a second WAL connection, so a long sender-list scan does not hold the preload write lock.
+- Quick Filter uses a Unicode `casefold` SQL function.
+- New-mail lookup uses reconnect-safe `FETCH`, then `STATUS UIDNEXT`, then `UID SEARCH` for UIDs newer than the cursor. An empty new-mail or older-mail window stays empty and complete.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **97 passed**. New tests cover stale background results, the running-flag overlap, snapshot compute without mutating the controller, filtered-out sender fallback, pending-refresh bookkeeping, Unicode Quick Filter, empty new-mail refresh, and UIDNEXT fallback when the highest-UID fetch fails.
