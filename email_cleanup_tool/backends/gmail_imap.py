@@ -8,6 +8,7 @@ Desktop ``credentials.json`` from the Cloud project, stores its token in
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -85,7 +86,9 @@ class GmailImapOAuthBackend(ImapBackend):
             self.disconnect()
             raise BackendError(
                 "Could not sign in to Gmail over IMAP with Google. "
-                "Confirm IMAP is enabled in Gmail settings and try Connect again."
+                f"{_safe_cause(exc)} "
+                "Personal Gmail accounts have IMAP always on. "
+                "If this is a Google Workspace account, ask the admin whether IMAP is allowed."
             ) from exc
 
     def account_key(self) -> str:
@@ -123,8 +126,16 @@ class GmailImapOAuthBackend(ImapBackend):
         self._access_token = token
 
     def _ensure_session(self) -> None:
-        if self._creds is not None and access_token_needs_refresh(self._creds):
-            self._imap = None
+        if (
+            self._creds is not None
+            and self._session_wanted
+            and access_token_needs_refresh(self._creds)
+        ):
+            # Close the old socket and refresh before Gmail drops the hour-long
+            # OAuth IMAP session. refresh_credentials must not no-op while the
+            # access token is still marked valid but inside the skew window.
+            self._reconnect()
+            return
         if self._token_provider is not None and self._imap is None and self._session_wanted:
             email, token = self._token_provider()
             self._email = email
@@ -157,3 +168,15 @@ class GmailImapOAuthBackend(ImapBackend):
                 if access_token_needs_refresh(self._creds):
                     raise
         super()._reconnect()
+
+
+_TOKEN_RE = re.compile(r"(ya29\.[A-Za-z0-9._\-]+|Bearer\s+\S+)", re.IGNORECASE)
+
+
+def _safe_cause(exc: BaseException) -> str:
+    text = str(exc).strip() or exc.__class__.__name__
+    text = _TOKEN_RE.sub("[token]", text)
+    text = re.sub(r"\s+", " ", text)
+    if len(text) > 180:
+        text = text[:177] + "..."
+    return text

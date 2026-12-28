@@ -99,6 +99,9 @@ def load_or_authorize(
     scopes: Sequence[str],
     *,
     prompt: str = "consent",
+    credentials_cls: Any = None,
+    request_cls: Any = None,
+    flow_cls: Any = None,
 ) -> Any:
     """Return valid Google credentials, refreshing or opening the browser.
 
@@ -107,52 +110,67 @@ def load_or_authorize(
     """
     from .backends.base import BackendError, MissingOAuthDependencies, OAUTH_INSTALL_HINT
 
-    if not _oauth_ready():
-        raise MissingOAuthDependencies(OAUTH_INSTALL_HINT)
+    if credentials_cls is None or request_cls is None or flow_cls is None:
+        if not _oauth_ready():
+            raise MissingOAuthDependencies(OAUTH_INSTALL_HINT)
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+
+        credentials_cls = credentials_cls or Credentials
+        request_cls = request_cls or Request
+        flow_cls = flow_cls or InstalledAppFlow
     cred_file = Path(credentials_path).expanduser()
     if not credentials_path or not cred_file.is_file():
         raise BackendError(
             "Choose a Desktop OAuth credentials.json file. "
             "See docs/GMAIL_OAUTH_SETUP.md for click-by-click setup."
         )
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
-    from google_auth_oauthlib.flow import InstalledAppFlow
 
     token_file = Path(token_path).expanduser()
     creds = None
     if token_file.is_file():
         try:
-            creds = Credentials.from_authorized_user_file(str(token_file), list(scopes))
+            creds = credentials_cls.from_authorized_user_file(str(token_file), list(scopes))
         except Exception:
             creds = None
     if creds and not token_has_full_mail_scope(creds):
         creds = None
-    if creds and creds.valid and scopes_satisfied(creds, scopes):
+    if creds and creds.valid and scopes_satisfied(creds, scopes) and not access_token_needs_refresh(creds):
         return creds
-    if creds and creds.expired and creds.refresh_token and scopes_satisfied(creds, scopes):
-        creds.refresh(Request())
-        _write_token(token_file, creds)
-        return creds
-    flow = InstalledAppFlow.from_client_secrets_file(str(cred_file), list(scopes))
+    if creds and creds.refresh_token and scopes_satisfied(creds, scopes):
+        try:
+            creds.refresh(request_cls())
+            _write_token(token_file, creds)
+            return creds
+        except Exception:
+            # Testing-mode refresh tokens expire after about 7 days, and users
+            # can revoke access. Fall back to a fresh browser sign-in.
+            creds = None
+    flow = flow_cls.from_client_secrets_file(str(cred_file), list(scopes))
     creds = flow.run_local_server(port=0, prompt=prompt)
     _write_token(token_file, creds)
     return creds
 
 
-def refresh_credentials(creds: Any, token_path: str) -> Any:
-    """Refresh an expired access token and persist the token file."""
-    from google.auth.transport.requests import Request
-
+def refresh_credentials(creds: Any, token_path: str, request: Any = None) -> Any:
+    """Refresh an access token that is expired or about to expire."""
     from .backends.base import BackendError
 
     if creds is None:
         raise BackendError("Google sign-in expired. Connect again.")
-    if getattr(creds, "valid", False):
+    if getattr(creds, "valid", False) and not access_token_needs_refresh(creds):
         return creds
     if not getattr(creds, "refresh_token", None):
         raise BackendError("Google sign-in expired. Connect again.")
-    creds.refresh(Request())
+    if request is None:
+        from google.auth.transport.requests import Request
+
+        request = Request()
+    try:
+        creds.refresh(request)
+    except Exception as exc:
+        raise BackendError("Google sign-in expired. Connect again.") from exc
     _write_token(Path(token_path).expanduser(), creds)
     return creds
 

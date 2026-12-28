@@ -6,12 +6,17 @@ import base64
 import json
 from types import SimpleNamespace
 
+from datetime import datetime, timedelta, timezone
+
 from email_cleanup_tool.oauth import (
     IMAP_OAUTH_SCOPES,
     SCOPE_FULL,
     SCOPE_MODIFY,
+    access_token_needs_refresh,
     email_from_id_token,
     legacy_modify_token_present,
+    load_or_authorize,
+    refresh_credentials,
     resolve_gmail_address,
     scopes_satisfied,
     token_has_full_mail_scope,
@@ -58,3 +63,70 @@ def test_email_comes_from_id_token_not_gmail_api():
     creds = SimpleNamespace(id_token=_id_token("owner@gmail.com"), token="access")
     assert email_from_id_token(creds.id_token) == "owner@gmail.com"
     assert resolve_gmail_address(creds) == "owner@gmail.com"
+
+
+class _FakeCreds:
+    def __init__(self, *, valid=True, expired=False, expiry=None, refresh_error=None):
+        self.valid = valid
+        self.expired = expired
+        self.expiry = expiry
+        self.refresh_token = "refresh"
+        self.token = "access"
+        self.scopes = [SCOPE_FULL]
+        self.refresh_error = refresh_error
+        self.refresh_calls = 0
+
+    def refresh(self, _request):
+        self.refresh_calls += 1
+        if self.refresh_error:
+            raise self.refresh_error
+        self.valid = True
+        self.expired = False
+        self.token = "access-refreshed"
+        self.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    def to_json(self):
+        return json.dumps({"token": self.token, "scopes": self.scopes})
+
+
+def test_refresh_credentials_renews_token_inside_skew_window(tmp_path):
+    creds = _FakeCreds(expiry=datetime.now(timezone.utc) + timedelta(seconds=30))
+    assert creds.valid is True
+    assert access_token_needs_refresh(creds) is True
+    refreshed = refresh_credentials(creds, str(tmp_path / "token-imap.json"), request=object())
+    assert refreshed.refresh_calls == 1
+    assert refreshed.token == "access-refreshed"
+
+
+def test_load_or_authorize_falls_back_when_refresh_token_is_revoked(tmp_path):
+    creds_path = tmp_path / "credentials.json"
+    creds_path.write_text("{}", encoding="utf-8")
+    token_path = tmp_path / "token-imap.json"
+    token_path.write_text("{}", encoding="utf-8")
+    saved = _FakeCreds(valid=False, expired=True, refresh_error=RuntimeError("invalid_grant"))
+    fresh = _FakeCreds()
+
+    class FakeCredentials:
+        @staticmethod
+        def from_authorized_user_file(_path, _scopes):
+            return saved
+
+    class FakeFlow:
+        @staticmethod
+        def from_client_secrets_file(_path, _scopes):
+            return FakeFlow()
+
+        def run_local_server(self, port=0, prompt="consent"):
+            return fresh
+
+    result = load_or_authorize(
+        str(creds_path),
+        str(token_path),
+        IMAP_OAUTH_SCOPES,
+        credentials_cls=FakeCredentials,
+        request_cls=lambda: object(),
+        flow_cls=FakeFlow,
+    )
+    assert result is fresh
+    assert saved.refresh_calls == 1
+    assert token_path.read_text(encoding="utf-8")

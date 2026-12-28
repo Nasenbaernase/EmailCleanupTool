@@ -265,3 +265,33 @@ python3 -m pytest -q
 ```
 
 Result: **68 passed**. Tests are offline: mocked IMAP, mocked XOAUTH2, Demo data. Live Google sign-in was not exercised here.
+
+## Follow-ups on Gmail IMAP sign-in (2026-12-28)
+
+The owner asked for a few corrections before handing PR #3 over.
+
+### IMAP always on
+
+Personal Gmail accounts have had IMAP always on since January 2025 ([Gmail Help](https://support.google.com/mail/answer/7126229)). Docs and the Google sign-in error no longer tell the user to enable IMAP. Workspace accounts may still have IMAP controlled by an admin. The **Folder size limits** check stays.
+
+### Diagnosable connect errors
+
+`GmailImapOAuthBackend.connect` now includes a short cause. Tokens are stripped from that text.
+
+### Expired Testing refresh tokens
+
+If `creds.refresh` fails with `invalid_grant` or another refresh error, `load_or_authorize` opens a fresh browser sign-in instead of crashing.
+
+### Near-expiry reconnect loop
+
+Verified: `access_token_needs_refresh` is true within 120 seconds of expiry, `_ensure_session` dropped `_imap` without closing it, and `refresh_credentials` returned early while `creds.valid` was still true. That could reconnect on every command and leak the old socket. Near-expiry now refreshes, closes the old connection, and reconnects once.
+
+### Delete reconnect and UID cache
+
+Refresh for new mail and sender search already used live `UID SEARCH`, not `_uid_cache`. Load More did use the cache, and the cache was not cleared after delete or reconnect, so a later Load More could see stale UIDs. The cache is now cleared on reconnect and after each delete batch. Delete MOVE/COPY/STORE re-select the intended folder after a reconnect. Permanent delete no longer falls back to the newest Trash UIDs if the moved messages cannot be found.
+
+### Commands and results
+
+```bash
+python3 -m pytest -q
+```

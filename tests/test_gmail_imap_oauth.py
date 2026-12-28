@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
+from email_cleanup_tool.backends.base import BackendError
 from email_cleanup_tool.backends.gmail_imap import GmailImapOAuthBackend
 from email_cleanup_tool.backends.imap import compact_uid_set
 from email_cleanup_tool.controller import SpamCleanerController
 from email_cleanup_tool.models import DeleteMode, FolderId, SpamMessage
-from email_cleanup_tool.oauth import xoauth2_bytes
+from email_cleanup_tool.oauth import SCOPE_FULL, xoauth2_bytes
 from tests.fakes import FakeIMAP, FakeImapMessage
 
 
@@ -161,3 +164,78 @@ def test_old_gmail_api_cache_rows_are_not_mixed_into_imap_deletes(cache_path):
     ids = cache_controller.loaded_ids_for_senders(["s2@example.com", "promo@deals-blast.example"])
     assert "1a29a6e091aaf80c" not in ids
     cache_controller.close()
+
+
+def test_connect_error_includes_cause_without_token():
+    class BoomIMAP(FakeIMAP):
+        def authenticate(self, mechanism, authobject):
+            raise RuntimeError("AUTHENTICATE failed for ya29.secret-token-value")
+
+    fake = BoomIMAP(_messages())
+    backend = GmailImapOAuthBackend(
+        imap_factory=lambda: fake,
+        token_provider=lambda: ("user@gmail.com", "ya29.fake-token"),
+    )
+    try:
+        backend.connect()
+        raise AssertionError("connect should fail")
+    except BackendError as exc:
+        text = str(exc)
+        assert "AUTHENTICATE failed" in text
+        assert "ya29.secret-token-value" not in text
+        assert "IMAP always on" in text
+        assert "Enable IMAP" not in text
+
+
+def test_near_expiry_refresh_closes_old_socket_and_does_not_loop(monkeypatch):
+    sockets: list[FakeIMAP] = []
+
+    def factory():
+        fake = FakeIMAP(_messages(3))
+        sockets.append(fake)
+        return fake
+
+    class Creds:
+        def __init__(self):
+            self.valid = True
+            self.expired = False
+            self.token = "old-access"
+            self.refresh_token = "refresh"
+            self.scopes = [SCOPE_FULL]
+            self.expiry = datetime.now(timezone.utc) + timedelta(seconds=30)
+            self.id_token = ""
+            self.refresh_calls = 0
+
+        def refresh(self, _request):
+            self.refresh_calls += 1
+            self.token = "new-access"
+            self.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+            self.valid = True
+
+        def to_json(self):
+            return "{}"
+
+    creds = Creds()
+    creds.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    backend = GmailImapOAuthBackend(
+        imap_factory=factory,
+        creds=creds,
+        email_address="user@gmail.com",
+        token_path="/tmp/email-cleanup-near-expiry-token.json",
+    )
+    monkeypatch.setattr(
+        "email_cleanup_tool.backends.gmail_imap.refresh_credentials",
+        lambda current, _path: current.refresh(None) or current,
+    )
+    backend.connect()
+    first = sockets[0]
+    creds.expiry = datetime.now(timezone.utc) + timedelta(seconds=30)
+    backend.fetch_page(FolderId.SPAM, page_size=1)
+    assert creds.refresh_calls == 1
+    assert creds.token == "new-access"
+    assert len(sockets) == 2
+    assert first.logged_in is False
+    backend.fetch_page(FolderId.SPAM, page_size=1)
+    assert creds.refresh_calls == 1
+    assert len(sockets) == 2
+    backend.disconnect()

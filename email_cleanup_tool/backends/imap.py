@@ -301,9 +301,13 @@ class ImapBackend(SpamBackend):
             raise
         except imaplib.IMAP4.error as exc:
             self.disconnect()
-            raise BackendError(
-                "Could not sign in over IMAP. Confirm IMAP is enabled and the password is correct."
-            ) from exc
+            hint = "Check the username and password."
+            if self.is_gmail_host():
+                hint = (
+                    "Check the username and App Password. Personal Gmail accounts have IMAP always on. "
+                    "If this is a Google Workspace account, ask the admin whether IMAP is allowed."
+                )
+            raise BackendError(f"Could not sign in over IMAP. {hint}") from exc
         except OSError as exc:
             self.disconnect()
             raise BackendError(f"Network error connecting to {self.host}:{self.port}.") from exc
@@ -391,6 +395,7 @@ class ImapBackend(SpamBackend):
         self._load_capabilities()
         self._folder_names = folders
         self._trash_name = trash
+        self._uid_cache.clear()
         if not self._folder_names:
             self._discover_folders()
         if mailbox:
@@ -779,36 +784,48 @@ class ImapBackend(SpamBackend):
                 result.deleted_ids.extend(batch)
             except Exception as exc:
                 result.errors.append(f"Batch starting at {batch[0]} failed: {exc}")
+            self._uid_cache.clear()
             processed += len(batch)
             if progress:
                 progress(f"Deleted {min(processed, len(ids))} / {len(ids)}...", processed, len(ids))
         return result
 
     def _uid_store_deleted(self, uid_set: str) -> None:
-        client = self._client()
-        typ, _ = client.uid("STORE", uid_set, "+FLAGS", r"(\Deleted)")
-        if typ != "OK":
-            raise BackendError("IMAP STORE \\Deleted failed.")
-        try:
-            client.expunge()
-        except Exception:
-            client.uid("EXPUNGE", uid_set)
+        def _do_store():
+            client = self._client()
+            typ, _ = client.uid("STORE", uid_set, "+FLAGS", r"(\Deleted)")
+            if typ != "OK":
+                raise BackendError("IMAP STORE \\Deleted failed.")
+            try:
+                client.expunge()
+            except Exception as exc:
+                if self._is_disconnect_error(exc):
+                    raise
+                client.uid("EXPUNGE", uid_set)
+
+        self._with_reconnect(_do_store)
 
     def _move_to_trash(self, mailbox: str, trash: str, uids: Sequence[str]) -> None:
-        self._select(mailbox)
-        client = self._client()
-        uid_set = ",".join(uids)
-        if self._has_capability("MOVE"):
-            try:
-                typ, _ = client.uid("MOVE", uid_set, f'"{trash}"')
-                if typ == "OK":
-                    return
-            except Exception:
-                pass
-        typ, _ = client.uid("COPY", uid_set, f'"{trash}"')
-        if typ != "OK":
-            raise BackendError(f"Could not copy messages to {trash}.")
-        self._uid_store_deleted(uid_set)
+        def _do_move():
+            # Re-select after any reconnect so a dropped delete cannot run in Trash
+            # or another folder by accident.
+            self._select(mailbox)
+            client = self._client()
+            uid_set = ",".join(uids)
+            if self._has_capability("MOVE"):
+                try:
+                    typ, _ = client.uid("MOVE", uid_set, f'"{trash}"')
+                    if typ == "OK":
+                        return
+                except Exception as exc:
+                    if self._is_disconnect_error(exc):
+                        raise
+            typ, _ = client.uid("COPY", uid_set, f'"{trash}"')
+            if typ != "OK":
+                raise BackendError(f"Could not copy messages to {trash}.")
+            self._uid_store_deleted(uid_set)
+
+        self._with_reconnect(_do_move)
 
     def _permanent_delete(self, mailbox: str, trash: str, uids: Sequence[str]) -> None:
         if self.is_gmail_account():
@@ -823,23 +840,31 @@ class ImapBackend(SpamBackend):
                     found = self._uid_search(f"X-GM-MSGID {gm_id}")
                     trash_uids.extend(str(uid) for uid in found)
             if not trash_uids:
-                all_trash = self._uid_search("ALL")
-                all_trash.sort(reverse=True)
-                trash_uids = [str(uid) for uid in all_trash[: len(uids)]]
-            if trash_uids:
-                self._uid_store_deleted(",".join(trash_uids))
+                raise BackendError(
+                    "Could not find the moved messages in Trash, so permanent delete stopped."
+                )
+            self._uid_store_deleted(",".join(trash_uids))
             return
         self._select(mailbox)
         self._uid_store_deleted(",".join(uids))
 
     def _gm_msgids(self, mailbox: str, uids: Sequence[str]) -> list[str]:
         self._select(mailbox)
-        client = self._client()
-        try:
+
+        def _do_fetch():
+            client = self._client()
             typ, data = client.uid("FETCH", ",".join(uids), "(UID X-GM-MSGID)")
-        except Exception:
+            if typ != "OK" or not data:
+                return []
+            return data
+
+        try:
+            data = self._with_reconnect(_do_fetch)
+        except Exception as exc:
+            if self._is_disconnect_error(exc):
+                raise
             return []
-        if typ != "OK" or not data:
+        if not data:
             return []
         ids: list[str] = []
         for item in data:

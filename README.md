@@ -126,7 +126,7 @@ Folder detection uses RFC 6154 `SPECIAL-USE` flags (`\Junk`, `\Trash`) and commo
 1. Turn on 2-Step Verification: [https://myaccount.google.com/security](https://myaccount.google.com/security).
 2. Open App Passwords: [https://myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
 3. Create an app password named `Email Cleanup Tool`.
-4. Confirm IMAP is enabled in Gmail settings.
+4. Personal Gmail accounts have IMAP always on; there is nothing to enable. For a Google Workspace account, ask the admin if IMAP is allowed.
 
 The password field is masked. Passwords and tokens are never written to the log.
 
@@ -150,7 +150,7 @@ pip install -r requirements-oauth.txt
 
 2. Create a Google Cloud project, configure the OAuth consent screen (**External**, **Testing**), create a **Desktop app** OAuth client, then add yourself as a Test user at [Google Auth Platform → Audience](https://console.developers.google.com/auth/audience).
 3. Download the JSON and keep it as `credentials.json` (do not commit it).
-4. In Gmail settings, turn IMAP on and set **Folder size limits** to **Do not limit the number of messages in an IMAP folder** so a 500,000-message Inbox is fully visible.
+4. Personal Gmail accounts have IMAP always on; there is nothing to enable. For a Google Workspace account, ask the admin if IMAP is allowed. In Gmail settings, set **Folder size limits** to **Do not limit the number of messages in an IMAP folder** so a 500,000-message Inbox is fully visible.
 5. In the app choose **Gmail (Google sign-in)**, click **Browse…**, select `credentials.json`, then **Connect**.
 6. Sign in on the Google consent page. Google asks to **Read, compose, send, and permanently delete all your email from Gmail**. This app never sends mail. The app stores `token-imap.json` next to the credentials file (gitignored). A leftover `token.json` from the old Gmail API mode is not reused; sign in again if asked.
 

@@ -137,14 +137,19 @@ The JSON contains a client id and client secret. It cannot read mail by itself, 
 
 ---
 
-## 6. Turn on IMAP and show the whole folder
+## 6. IMAP access and folder size limits
+
+Personal Gmail accounts have had IMAP **always on** since January 2025. There is no **Enable IMAP** option, and you do not need to turn anything on. See [Add Gmail to another email client](https://support.google.com/mail/answer/7126229).
+
+If this is a **Google Workspace** account, an administrator can still disable IMAP. Ask the admin to allow IMAP for the account.
+
+For a very large mailbox, still check folder size limits:
 
 1. In Gmail on the web, click the gear → **See all settings**.
 2. Open **Forwarding and POP/IMAP**.
-3. Enable IMAP.
-4. Under **Folder size limits**, choose **Do not limit the number of messages in an IMAP folder**.  
+3. Under **Folder size limits**, choose **Do not limit the number of messages in an IMAP folder**.  
    If this is left at 1,000 or another cap, a 500,000-message Inbox looks small to every IMAP client, including this app.
-5. Save changes.
+4. Save changes.
 
 ---
 
@@ -202,14 +207,11 @@ If you previously used the Gmail API connection, ignore the old `token.json` and
 ### IMAP folder looks incomplete
 
 - Set Gmail **Folder size limits** to **Do not limit the number of messages in an IMAP folder**.
-- Confirm IMAP is enabled.
+- Personal Gmail accounts have IMAP always on. For Workspace accounts, ask the admin whether IMAP is allowed.
 
 ### Tokens expire after 7 days
 
-While the consent screen stays in **Testing**, Google expires refresh tokens after about **7 days**. When that happens:
-
-1. Delete `token-imap.json`.
-2. Connect again and approve the consent screen.
+While the consent screen stays in **Testing**, Google expires refresh tokens after about **7 days**. When that happens, Connect again. The app opens the browser for a fresh sign-in instead of failing on the expired token. You can also delete `token-imap.json` first if you want a clean start.
 
 That weekly re-login is normal for a personal Testing project. You do not need to publish the app to keep using it yourself.
 

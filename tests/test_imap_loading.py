@@ -1,7 +1,7 @@
 """IMAP loading: skip cached UIDs, cancel cursor, reconnect, chunk size."""
 
 from email_cleanup_tool.backends.imap import ImapBackend
-from email_cleanup_tool.models import FolderId, PageCursor
+from email_cleanup_tool.models import DeleteMode, FolderId, PageCursor
 from email_cleanup_tool.queries import IMAP_FETCH_CHUNK
 from tests.fakes import FakeIMAP, FakeImapMessage
 
@@ -82,6 +82,55 @@ def test_imap_reconnects_after_socket_drop():
     fake.drop_after_commands = fake._command_count + 1
     page = backend.fetch_page(FolderId.SPAM, page_size=3)
     assert len(page.messages) == 3
+    backend.disconnect()
+
+
+def test_uid_cache_is_cleared_after_delete_and_reconnect():
+    fake = FakeIMAP(_many(6))
+    backend = ImapBackend(
+        username="user@gmail.com",
+        password="app-password",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    first = backend.fetch_page(FolderId.SPAM, page_size=2)
+    backend.fetch_page(FolderId.SPAM, page_size=2, cursor=first.cursor)
+    assert backend._uid_cache
+    backend.delete_ids(FolderId.SPAM, ["6"], DeleteMode.TRASH)
+    assert backend._uid_cache == {}
+    backend.fetch_page(FolderId.SPAM, page_size=2, cursor=first.cursor)
+    assert backend._uid_cache
+    fake.drop_after_commands = fake._command_count + 1
+    backend.fetch_page(FolderId.SPAM, page_size=1, cursor=first.cursor)
+    searches_before = len(
+        [cmd for cmd in fake.commands if cmd[0] == "UID" and cmd[1] == "SEARCH"]
+    )
+    backend.fetch_page(FolderId.SPAM, page_size=1, cursor=first.cursor)
+    searches_after = len(
+        [cmd for cmd in fake.commands if cmd[0] == "UID" and cmd[1] == "SEARCH"]
+    )
+    # Reconnect cleared the cache, so the next Load More searches again.
+    assert searches_after == searches_before + 1
+    assert backend._uid_cache
+    backend.disconnect()
+
+
+def test_delete_reconnect_reselects_source_folder():
+    fake = FakeIMAP(_many(3))
+    backend = ImapBackend(
+        username="user@gmail.com",
+        password="app-password",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    fake.drop_after_commands = fake._command_count + 1
+    result = backend.delete_ids(FolderId.SPAM, ["3"], DeleteMode.TRASH)
+    assert result.deleted == 1
+    selected = [cmd[1] for cmd in fake.commands if cmd[0] == "SELECT"]
+    assert selected
+    assert "Spam" in selected[-1] or selected[-1] == "[Gmail]/Spam"
+    leftover = backend.fetch_page(FolderId.SPAM, page_size=10)
+    assert "3" not in {m.msg_id for m in leftover.messages}
     backend.disconnect()
 
 
