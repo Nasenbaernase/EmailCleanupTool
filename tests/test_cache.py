@@ -170,6 +170,17 @@ def test_existing_cache_gains_new_index_without_losing_rows(cache_path):
     assert groups[0].size_bytes == 1234
 
 
+def test_known_ids_are_reused_until_the_cache_changes(cache_path):
+    cache = HeaderCache(cache_path)
+    cache.upsert_messages("demo", "INBOX", [_msg("a", "a@example.com", 10)])
+    first = cache.known_ids("demo", "INBOX")
+    second = cache.known_ids("demo", "INBOX")
+    assert first is second
+    cache.upsert_messages("demo", "INBOX", [_msg("b", "b@example.com", 11)])
+    assert cache.known_ids("demo", "INBOX") == {"a", "b"}
+    cache.close()
+
+
 def test_list_senders_scales_with_many_distinct_senders(cache_path):
     cache = HeaderCache(cache_path)
     messages = [

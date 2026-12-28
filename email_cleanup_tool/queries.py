@@ -13,6 +13,11 @@ IMAP_DELETE_BATCH = 100
 # Header-only FETCH chunks. 400 UIDs keeps each command modest while cutting
 # round trips versus the old 80-UID batches on large Gmail mailboxes.
 IMAP_FETCH_CHUNK = 400
+# Later IMAP pages search a bounded UID window instead of every remaining UID.
+# The span grows when UIDs are sparse, but stays small enough that one SEARCH
+# response cannot approach imaplib's default 1,000,000-byte line limit.
+IMAP_UID_SEARCH_SPAN = 2000
+IMAP_UID_SEARCH_SPAN_MAX = 20000
 
 
 def imap_from_search(sender_email: str) -> str:

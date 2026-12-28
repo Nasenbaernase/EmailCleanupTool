@@ -65,6 +65,13 @@ def _parse_iso(value: str) -> Optional[datetime]:
         return None
 
 
+def _like_needle(query: str) -> str:
+    """Build a substring LIKE pattern and escape SQLite wildcards."""
+    text = (query or "").strip().lower()
+    text = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{text}%"
+
+
 def _message_order_sql(order_column: str, descending: bool) -> str:
     """Whitelist ORDER BY fragments so callers cannot inject SQL."""
     direction = "DESC" if descending else "ASC"
@@ -96,11 +103,18 @@ class HeaderCache:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._generation = 0
+        self._known_ids: dict[tuple[str, str], set[str]] = {}
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._ensure_size_column_locked()
             self._ensure_indexes_locked()
             self._conn.commit()
+
+    @property
+    def generation(self) -> int:
+        """Increments whenever cached headers are inserted or deleted."""
+        return self._generation
 
     def _ensure_size_column_locked(self) -> None:
         columns = {
@@ -168,6 +182,8 @@ class HeaderCache:
                 """,
                 rows,
             )
+            self._remember_ids_locked(account_key, folder, [message.msg_id for message in messages])
+            self._generation += 1
             self._refresh_indexed_count_locked(account_key, folder)
             self._conn.commit()
         return len(rows)
@@ -194,6 +210,8 @@ class HeaderCache:
                     [account_key, folder, *chunk],
                 )
                 deleted += cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+            self._forget_ids_locked(account_key, folder, msg_ids)
+            self._generation += 1
             self._refresh_indexed_count_locked(account_key, folder)
             self._conn.commit()
         return deleted
@@ -228,6 +246,8 @@ class HeaderCache:
                         """,
                         [account_key, folder, *chunk],
                     )
+            self._forget_ids_locked(account_key, folder, ids)
+            self._generation += 1
             self._refresh_indexed_count_locked(account_key, folder)
             self._conn.commit()
         return ids
@@ -287,6 +307,27 @@ class HeaderCache:
             )
         return groups
 
+    def sender_emails_matching_query(self, account_key: str, folder: str, query: str) -> set[str]:
+        """Return sender addresses whose email, name, or subject contains ``query``."""
+        needle = (query or "").strip()
+        if not needle:
+            return set()
+        pattern = _like_needle(needle)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT sender_email FROM messages
+                WHERE account_key=? AND folder=?
+                  AND (
+                    LOWER(sender_email) LIKE ? ESCAPE '\\'
+                    OR LOWER(display_name) LIKE ? ESCAPE '\\'
+                    OR LOWER(subject) LIKE ? ESCAPE '\\'
+                  )
+                """,
+                (account_key, folder, pattern, pattern, pattern),
+            ).fetchall()
+        return {row["sender_email"] for row in rows}
+
     def subjects_by_sender(self, account_key: str, folder: str) -> dict[str, list[str]]:
         mapping: dict[str, list[str]] = {}
         with self._lock:
@@ -309,6 +350,7 @@ class HeaderCache:
         limit: Optional[int] = None,
         order_column: str = "date",
         descending: bool = True,
+        query: str = "",
     ) -> list[SpamMessage]:
         sql = """
             SELECT msg_id, sender_email, display_name, subject, date_iso, timestamp, size_bytes
@@ -320,6 +362,17 @@ class HeaderCache:
             placeholders = ",".join("?" for _ in sender_emails)
             sql += f" AND sender_email IN ({placeholders})"
             params.extend(sender_emails)
+        needle = (query or "").strip()
+        if needle:
+            pattern = _like_needle(needle)
+            sql += """
+                AND (
+                    LOWER(sender_email) LIKE ? ESCAPE '\\'
+                    OR LOWER(display_name) LIKE ? ESCAPE '\\'
+                    OR LOWER(subject) LIKE ? ESCAPE '\\'
+                )
+            """
+            params.extend([pattern, pattern, pattern])
         sql += " ORDER BY " + _message_order_sql(order_column, descending)
         if limit is not None:
             sql += " LIMIT ?"
@@ -391,6 +444,9 @@ class HeaderCache:
 
     def count_messages(self, account_key: str, folder: str) -> int:
         with self._lock:
+            known = self._known_ids.get((account_key, folder))
+            if known is not None:
+                return len(known)
             row = self._conn.execute(
                 "SELECT COUNT(*) AS n FROM messages WHERE account_key=? AND folder=?",
                 (account_key, folder),
@@ -488,19 +544,40 @@ class HeaderCache:
         return self.get_sync_state(account_key, folder)
 
     def known_ids(self, account_key: str, folder: str) -> set[str]:
+        """Return cached message ids, loading them from SQLite only once per folder."""
+        key = (account_key, folder)
         with self._lock:
+            cached = self._known_ids.get(key)
+            if cached is not None:
+                return cached
             rows = self._conn.execute(
                 "SELECT msg_id FROM messages WHERE account_key=? AND folder=?",
                 (account_key, folder),
             ).fetchall()
-        return {row["msg_id"] for row in rows}
+            loaded = {row["msg_id"] for row in rows}
+            self._known_ids[key] = loaded
+            return loaded
+
+    def _remember_ids_locked(self, account_key: str, folder: str, msg_ids: Sequence[str]) -> None:
+        known = self._known_ids.get((account_key, folder))
+        if known is not None:
+            known.update(str(msg_id) for msg_id in msg_ids)
+
+    def _forget_ids_locked(self, account_key: str, folder: str, msg_ids: Sequence[str]) -> None:
+        known = self._known_ids.get((account_key, folder))
+        if known is not None:
+            known.difference_update(str(msg_id) for msg_id in msg_ids)
 
     def _refresh_indexed_count_locked(self, account_key: str, folder: str) -> None:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM messages WHERE account_key=? AND folder=?",
-            (account_key, folder),
-        ).fetchone()
-        count = int(row["n"] if row else 0)
+        known = self._known_ids.get((account_key, folder))
+        if known is not None:
+            count = len(known)
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM messages WHERE account_key=? AND folder=?",
+                (account_key, folder),
+            ).fetchone()
+            count = int(row["n"] if row else 0)
         self._conn.execute(
             """
             UPDATE sync_state SET total_indexed=?

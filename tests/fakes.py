@@ -38,11 +38,16 @@ class FakeIMAP:
         self.drop_after_commands: Optional[int] = None
         self._command_count = 0
         self.authenticated_as = ""
+        self._uid_index: dict[tuple[str, int], FakeImapMessage] = {}
+        self._rebuild_index()
         self.list_lines = list_lines or [
             b'(\\HasNoChildren \\Inbox) "/" "INBOX"',
             b'(\\HasNoChildren \\Spam) "/" "[Gmail]/Spam"',
             b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
         ]
+
+    def _rebuild_index(self) -> None:
+        self._uid_index = {(m.folder, m.uid): m for m in self.messages}
 
     def _maybe_drop(self) -> None:
         self._command_count += 1
@@ -150,6 +155,7 @@ class FakeIMAP:
     def expunge(self):
         self.commands.append(("EXPUNGE",))
         self.messages = [m for m in self.messages if not getattr(m, "deleted", False)]
+        self._rebuild_index()
         return "OK", [b""]
 
     def _folder_key(self) -> str:
@@ -177,7 +183,16 @@ class FakeIMAP:
                 start_s, end_s = spec.split(":", 1)
                 start = int(start_s)
                 end = None if end_s == "*" else int(end_s)
-                found = [m for m in found if m.uid >= start and (end is None or m.uid <= end)]
+                folder = self._folder_key()
+                if end is not None and end - start <= 50_000:
+                    found = []
+                    lo, hi = (start, end) if start <= end else (end, start)
+                    for uid in range(lo, hi + 1):
+                        message = self._uid_index.get((folder, uid))
+                        if message is not None and not getattr(message, "deleted", False):
+                            found.append(message)
+                else:
+                    found = [m for m in found if m.uid >= start and (end is None or m.uid <= end)]
         elif upper.startswith("X-GM-MSGID"):
             gm = int(criteria.split()[-1])
             found = [m for m in found if m.gm_msgid == gm]
@@ -203,8 +218,10 @@ class FakeIMAP:
         spec = str(args[1]) if len(args) > 1 else ""
         wanted = set(self._parse_uid_set(uid_set))
         data = []
-        for message in self._in_selected():
-            if message.uid not in wanted:
+        folder = self._folder_key()
+        for uid in wanted:
+            message = self._uid_index.get((folder, uid))
+            if message is None or getattr(message, "deleted", False):
                 continue
             if "BODY.PEEK[]" in spec or "BODY[]" in spec:
                 raw = (
@@ -260,6 +277,7 @@ class FakeIMAP:
                     )
                     next_uid += 1
                     self.messages.append(clone)
+        self._rebuild_index()
         return "OK", [b"COPY"]
 
     def _move(self, args):

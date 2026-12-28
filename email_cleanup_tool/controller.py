@@ -7,7 +7,7 @@ from typing import Callable, Optional, Sequence
 
 from .backends.base import SpamBackend
 from .cache import HeaderCache
-from .grouping import filter_messages, filter_senders, sort_messages, sort_senders
+from .grouping import sort_senders
 from .headers import format_size_mb
 from .models import (
     DEFAULT_PAGE_SIZE,
@@ -44,6 +44,8 @@ class SpamCleanerController:
         self.sort_key: SortKey = SortKey.COUNT_DESC
         self.message_sort_column: str = "date"
         self.message_sort_desc: bool = True
+        self._sender_groups_cache: Optional[list[SenderGroup]] = None
+        self._sender_groups_token: Optional[tuple[str, str, int]] = None
 
     def close(self) -> None:
         if self.backend is not None:
@@ -79,16 +81,26 @@ class SpamCleanerController:
             raise RuntimeError("Connect to a mailbox first.")
         return self.backend
 
+    def _all_sender_groups(self) -> list[SenderGroup]:
+        token = (self.account_key, self.folder.value, self.cache.generation)
+        if self._sender_groups_cache is not None and self._sender_groups_token == token:
+            return self._sender_groups_cache
+        groups = self.cache.list_senders(self.account_key, self.folder.value)
+        self._sender_groups_cache = groups
+        self._sender_groups_token = token
+        return groups
+
     def cached_sender_groups(self) -> list[SenderGroup]:
         if not self.account_key:
             return []
-        groups = self.cache.list_senders(self.account_key, self.folder.value)
-        subjects: dict[str, list[str]] = {}
-        if (self.query or "").strip():
-            # Subject text is only needed when the Quick Filter is active.
-            subjects = self.cache.subjects_by_sender(self.account_key, self.folder.value)
-        filtered = filter_senders(groups, self.query, subjects)
-        return sort_senders(filtered, self.sort_key)
+        groups = self._all_sender_groups()
+        query = (self.query or "").strip()
+        if query:
+            matching = self.cache.sender_emails_matching_query(
+                self.account_key, self.folder.value, query
+            )
+            groups = [group for group in groups if group.email in matching]
+        return sort_senders(groups, self.sort_key)
 
     def cached_messages(
         self,
@@ -98,24 +110,9 @@ class SpamCleanerController:
         if not self.account_key:
             return []
         query = (self.query or "").strip()
-        if query:
-            # Filtering is a substring match across sender, name, and subject,
-            # so the matching rows still have to be scanned in Python.
-            messages = self.cache.list_messages(
-                self.account_key,
-                self.folder.value,
-                sender_emails=sender_emails,
-                limit=None,
-            )
-            messages = filter_messages(messages, query)
-            messages = sort_messages(
-                messages, self.message_sort_column, self.message_sort_desc
-            )
-            if limit is not None:
-                return messages[:limit]
-            return messages
-        # The message pane only shows ``MESSAGE_LIST_LIMIT`` rows. Ask SQLite
-        # for that window instead of loading every header in a huge folder.
+        # SQLite applies the Quick Filter, sort, and 2,000-row window so a
+        # 500,000-message folder is never materialized in Python just to
+        # paint the message pane.
         return self.cache.list_messages(
             self.account_key,
             self.folder.value,
@@ -123,6 +120,7 @@ class SpamCleanerController:
             limit=limit,
             order_column=self.message_sort_column,
             descending=self.message_sort_desc,
+            query=query,
         )
 
     def indexed_count(self) -> int:
@@ -357,7 +355,11 @@ class SpamCleanerController:
         account = self.backend.account_label() if self.backend else ""
         state = self.sync_state()
         indexed = self.indexed_count()
-        senders = self.indexed_sender_count()
+        senders = (
+            len(self._all_sender_groups())
+            if self.account_key
+            else 0
+        )
         size = format_size_mb(self.indexed_size_bytes())
         estimate = ""
         if state and state.estimated_total:

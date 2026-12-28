@@ -182,7 +182,7 @@ class DemoBackend(SpamBackend):
         page = items[offset : offset + page_size]
         loaded = 0
         delivered: list[SpamMessage] = []
-        cached = skip_ids or set()
+        cached = set(skip_ids or [])
         for message in page:
             if cancelled and cancelled():
                 break

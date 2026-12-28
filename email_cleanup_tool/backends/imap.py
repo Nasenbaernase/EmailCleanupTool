@@ -18,7 +18,14 @@ from ..models import (
     PageResult,
     SpamMessage,
 )
-from ..queries import IMAP_DELETE_BATCH, IMAP_FETCH_CHUNK, chunk_ids, imap_from_search
+from ..queries import (
+    IMAP_DELETE_BATCH,
+    IMAP_FETCH_CHUNK,
+    IMAP_UID_SEARCH_SPAN,
+    IMAP_UID_SEARCH_SPAN_MAX,
+    chunk_ids,
+    imap_from_search,
+)
 from .base import BackendError, CancelCallback, ProgressCallback, SpamBackend
 
 IMAP_HOST = "imap.gmail.com"
@@ -271,6 +278,7 @@ class ImapBackend(SpamBackend):
         self._selected: Optional[str] = None
         self._capabilities: set[str] = set()
         self._uid_cache: dict[str, list[int]] = {}
+        self._sender_uid_cache: dict[tuple[str, str], list[int]] = {}
         self._session_wanted = False
 
     def is_gmail_host(self) -> bool:
@@ -328,6 +336,17 @@ class ImapBackend(SpamBackend):
             starttls = getattr(client, "starttls", None)
             if callable(starttls):
                 starttls()
+        # imaplib.readline uses the module-level _MAXLINE (1,000,000 bytes).
+        # Bounded SEARCH windows stay well below that; this is a safety net
+        # for a sender wipe whose UID list is still large.
+        try:
+            imaplib._MAXLINE = max(int(getattr(imaplib, "_MAXLINE", 1000000)), 8_000_000)
+        except Exception:
+            pass
+        try:
+            client._MAXLINE = imaplib._MAXLINE  # type: ignore[attr-defined]
+        except Exception:
+            pass
         return client
 
     def _login_client(self, client) -> None:
@@ -340,6 +359,7 @@ class ImapBackend(SpamBackend):
         self._imap = None
         self._selected = None
         self._uid_cache.clear()
+        self._sender_uid_cache.clear()
         self._session_wanted = False
         if client is None:
             return
@@ -396,6 +416,7 @@ class ImapBackend(SpamBackend):
         self._folder_names = folders
         self._trash_name = trash
         self._uid_cache.clear()
+        self._sender_uid_cache.clear()
         if not self._folder_names:
             self._discover_folders()
         if mailbox:
@@ -518,6 +539,79 @@ class ImapBackend(SpamBackend):
         self._uid_cache[key] = list(found)
         return found
 
+    def _uid_window(
+        self,
+        low: int,
+        high: int,
+        page_size: int,
+        *,
+        reverse: bool,
+    ) -> tuple[list[int], bool]:
+        """Collect up to ``page_size`` UIDs from a bounded numeric range.
+
+        The window walks toward older or newer mail without asking the server
+        for every remaining UID in the folder.
+        """
+        if high < low or page_size <= 0:
+            return [], True
+        span = max(int(page_size), 1)
+        collected: list[int] = []
+        reached_end = False
+        cursor_low, cursor_high = int(low), int(high)
+        while cursor_low <= cursor_high and len(collected) < page_size:
+            if reverse:
+                window_low = max(cursor_low, cursor_high - span + 1)
+                window_high = cursor_high
+            else:
+                window_low = cursor_low
+                window_high = min(cursor_high, cursor_low + span - 1)
+            found = [
+                uid
+                for uid in self._uid_search(f"UID {window_low}:{window_high}")
+                if window_low <= uid <= window_high
+            ]
+            found.sort(reverse=reverse)
+            collected.extend(found)
+            if reverse:
+                if window_low <= cursor_low:
+                    reached_end = True
+                    break
+                cursor_high = window_low - 1
+            else:
+                if window_high >= cursor_high:
+                    reached_end = True
+                    break
+                cursor_low = window_high + 1
+            if len(found) < max(1, page_size // 2):
+                span = min(span * 2, IMAP_UID_SEARCH_SPAN_MAX)
+        window = collected[:page_size]
+        complete = reached_end and len(collected) <= page_size
+        return window, complete
+
+    def _highest_uid(self, total: int) -> Optional[int]:
+        if total <= 0:
+            return None
+        try:
+            client = self._client()
+            fetch = getattr(client, "fetch", None)
+            if not callable(fetch):
+                return None
+            typ, data = fetch(str(int(total)), "(UID)")
+            if typ != "OK" or not data:
+                return None
+            for item in data:
+                blob = b""
+                if isinstance(item, tuple):
+                    blob = _as_bytes(item[0])
+                elif isinstance(item, bytes):
+                    blob = item
+                match = _UID_RE.search(blob)
+                if match:
+                    return int(match.group(1))
+        except Exception:
+            return None
+        return None
+
     def fetch_page(
         self,
         folder: FolderId,
@@ -532,47 +626,78 @@ class ImapBackend(SpamBackend):
         mailbox = self.folder_name(folder)
         total = self._select(mailbox)
         page_size = max(1, int(page_size))
-        cached_ids = skip_ids or set()
+        # Copy so a live cache id-set can grow as chunks are saved without
+        # making later steps of this page think those UIDs were already skipped.
+        cached_ids = set(skip_ids or [])
 
         window: list[int] = []
         complete = False
         used_sequence_fetch = False
         sequence_messages: list[SpamMessage] = []
+        cancelled_now = False
 
         if newer_than_uid and str(newer_than_uid).isdigit():
-            uids = self._uid_search(f"UID {int(newer_than_uid) + 1}:*")
-            uids = [uid for uid in uids if uid > int(newer_than_uid)]
-            uids.sort(reverse=True)
-            window = uids[:page_size]
+            highest = self._highest_uid(total) or int(newer_than_uid)
+            window, _exhausted = self._uid_window(
+                int(newer_than_uid) + 1,
+                max(highest, int(newer_than_uid)),
+                page_size,
+                reverse=True,
+            )
             complete = True
         elif cursor and cursor.oldest_uid and str(cursor.oldest_uid).isdigit():
-            uids = self._cached_uids(mailbox, f"UID 1:{int(cursor.oldest_uid) - 1}")
-            uids = [uid for uid in uids if uid < int(cursor.oldest_uid)]
-            uids.sort(reverse=True)
-            window = uids[:page_size]
-            complete = len(uids) <= page_size
+            window, complete = self._uid_window(
+                1,
+                int(cursor.oldest_uid) - 1,
+                page_size,
+                reverse=True,
+            )
         elif total > 0:
-            # Newest page: FETCH the last N sequence numbers. Avoids enumerating
-            # every UID in a 500,000-message mailbox just to load the first page.
+            # Newest page: FETCH the last N sequence numbers in bounded chunks.
+            # Avoids enumerating every UID and avoids one huge FETCH of N headers.
             start_seq = max(1, total - page_size + 1)
             try:
-                sequence_messages = self._fetch_headers_by_sequence(start_seq, total)
+                seq_end = total
+                loaded_so_far = 0
+                while seq_end >= start_seq:
+                    if cancelled and cancelled():
+                        cancelled_now = True
+                        complete = False
+                        break
+                    seq_start = max(start_seq, seq_end - FETCH_CHUNK + 1)
+                    chunk_messages = self._fetch_headers_by_sequence(seq_start, seq_end)
+                    chunk_messages.sort(key=lambda item: int(item.msg_id), reverse=True)
+                    sequence_messages.extend(chunk_messages)
+                    fresh = [item for item in chunk_messages if item.msg_id not in cached_ids]
+                    if on_messages and fresh:
+                        on_messages(fresh)
+                    loaded_so_far += len(chunk_messages)
+                    if progress:
+                        progress(
+                            f"Loaded {loaded_so_far} / {page_size}...",
+                            loaded_so_far,
+                            total or page_size,
+                        )
+                    seq_end = seq_start - 1
                 sequence_messages.sort(key=lambda item: int(item.msg_id), reverse=True)
                 window = [int(item.msg_id) for item in sequence_messages]
                 used_sequence_fetch = True
-                complete = total <= page_size
+                complete = (total <= page_size) and not cancelled_now
             except Exception:
                 used_sequence_fetch = False
                 sequence_messages = []
         if not window and not used_sequence_fetch:
-            uids = self._cached_uids(mailbox, "ALL")
-            uids.sort(reverse=True)
-            window = uids[:page_size]
-            complete = len(uids) <= page_size
+            highest = self._highest_uid(total)
+            if highest:
+                window, complete = self._uid_window(1, highest, page_size, reverse=True)
+            else:
+                uids = self._cached_uids(mailbox, "ALL")
+                uids.sort(reverse=True)
+                window = uids[:page_size]
+                complete = len(uids) <= page_size
 
         messages: list[SpamMessage] = []
         fetched_uids: list[int] = []
-        cancelled_now = False
         by_uid = {int(item.msg_id): item for item in sequence_messages}
 
         for start in range(0, len(window), FETCH_CHUNK):
@@ -592,9 +717,9 @@ class ImapBackend(SpamBackend):
             ordered = [loaded_map[uid] for uid in chunk if uid in loaded_map]
             messages.extend(ordered)
             fetched_uids.extend(chunk)
-            if on_messages and ordered:
+            if on_messages and ordered and not used_sequence_fetch:
                 on_messages(ordered)
-            if progress:
+            if progress and not used_sequence_fetch:
                 progress(
                     f"Loaded {len(fetched_uids)} / {len(window)}...",
                     len(fetched_uids),
@@ -744,8 +869,13 @@ class ImapBackend(SpamBackend):
     ) -> IdPage:
         mailbox = self.folder_name(folder)
         self._select(mailbox)
-        uids = self._uid_search(imap_from_search(sender_email))
-        uids.sort(reverse=True)
+        cache_key = (mailbox, (sender_email or "").strip().lower())
+        cached = self._sender_uid_cache.get(cache_key)
+        if cached is None:
+            cached = self._uid_search(imap_from_search(sender_email))
+            cached.sort(reverse=True)
+            self._sender_uid_cache[cache_key] = list(cached)
+        uids = list(cached)
         offset = cursor.offset if cursor else 0
         page_size = max(1, int(page_size))
         window = [] if cancelled and cancelled() else uids[offset : offset + page_size]
@@ -785,6 +915,7 @@ class ImapBackend(SpamBackend):
             except Exception as exc:
                 result.errors.append(f"Batch starting at {batch[0]} failed: {exc}")
             self._uid_cache.clear()
+            self._sender_uid_cache.clear()
             processed += len(batch)
             if progress:
                 progress(f"Deleted {min(processed, len(ids))} / {len(ids)}...", processed, len(ids))
