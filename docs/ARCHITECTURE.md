@@ -70,14 +70,16 @@ Tables:
 
 On connect, the GUI paints cached distinct senders immediately, then the user can Refresh, Load More, or Pre-load. Deletes remove the matching `msg_id` rows so counts and MB totals drop at once.
 
+Sender totals are built with one newest-first scan of the current folder. Opening an older cache adds `idx_messages_sender_timestamp` on `(account_key, folder, sender_email, timestamp DESC)` and keeps every stored header. During Pre-load, chunk saves still update progress immediately, but full pane rebuilds are coalesced and throttled so a 500,000-message index does not queue hundreds of redundant refreshes. The finished state is always painted when the load ends.
+
 `--preload` uses the same cache and checkpoints on Ctrl+C.
 
 ## Threading model
 
 - Tk runs on the main thread only.
 - Connect, page fetch, pre-load, body download, search, and delete run on daemon worker threads.
-- Workers push `progress` / `done` / `error` tuples onto a queue.
-- `SpamCleanerApp._poll_queue` drains that queue with `root.after` and updates widgets.
+- Workers push `progress` / `done` / `error` / `refresh` tuples onto a queue.
+- `SpamCleanerApp._poll_queue` drains that queue with `root.after` and updates widgets. Many `refresh` events from one poll are collapsed into a single `refresh_views()` call.
 - A `threading.Event` implements Stop / Cancel.
 - The SQLite cache uses `check_same_thread=False` plus a re-entrant lock.
 

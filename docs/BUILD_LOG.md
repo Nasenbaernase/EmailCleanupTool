@@ -297,3 +297,60 @@ python3 -m pytest -q
 ```
 
 Result: **74 passed**. New tests cover revoked refresh-token fallback, near-expiry refresh, connect-error sanitizing, UID-cache invalidation, and delete reconnect folder selection.
+
+## Fast sender-list refresh for large mailboxes (2026-12-28)
+
+PR #3 (`cursor/gmail-imap-oauth-22c1`) made bulk IMAP loading possible, and it also refreshes the window every time a 400-header chunk is saved. That refresh rebuilds the sender list. On a large Inbox the rebuild was the slow part, so this follow-up is a separate branch based on PR #3. PR #3 itself was left unchanged.
+
+### What was slow
+
+`HeaderCache.list_senders()` first grouped messages by sender, then ran two more queries **for every sender**:
+
+1. all display names for that address, newest first
+2. the latest `date_iso` for that address
+
+`EXPLAIN QUERY PLAN` showed SQLite answering those per-sender queries with `idx_messages_timestamp`, which walks the whole folder. Cost grew with senders × messages:
+
+| Synthetic mailbox | Before: `list_senders()` | After: one folder scan |
+| --- | --- | --- |
+| 1,000 messages, 100 senders | 0.020 s | 0.002 s |
+| 10,000 messages, 1,000 senders | 1.756 s | 0.019 s |
+| 20,000 messages, 20,000 senders | 134.372 s | 0.099 s |
+
+The GUI refresh paid that cost again on every chunk. Before the fix, `refresh_views()` took 2.397 s for 10,000 messages / 1,000 senders, 10.382 s for 20,000 / 2,000, and 66.276 s for 50,000 / 5,000.
+
+An extra index on `(account_key, folder, sender_email, timestamp DESC)` would have made the old per-sender queries cheaper, but a 500,000-message folder with thousands of senders would still run thousands of queries. The durable fix is to stop doing that.
+
+### What changed
+
+- `list_senders()` now reads the folder once, newest timestamp first, and aggregates count, size, latest date, and distinct display names in Python. Newest non-empty name is still the label; older distinct names stay searchable; an empty newest name still falls back to an older name.
+- Opening a cache creates `idx_messages_sender_timestamp` if it is missing. Existing rows stay in place. That index also helps “messages from this sender, newest first”.
+- The message pane still shows at most 2,000 rows. With an empty Quick Filter, SQLite now returns that window instead of loading every header in the folder.
+- Subject text is loaded only when Quick Filter is non-empty.
+- Chunk saves still post progress immediately. `_poll_queue` collapses many `refresh` events into one rebuild, waits about 0.4 s between rebuilds while a load is running, and always paints the final state when the load finishes.
+
+Deletion safety is unchanged: Move to Trash remains the default, both confirmation dialogs remain, and deletes still remove the matching cached IDs.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **82 passed**. New tests cover newest-name aggregation, automatic index upgrade without data loss, sender-list time on 8,000 distinct senders, coalesced refreshes, throttling that still paints the finished state, Quick Filter, and selecting one sender.
+
+After-fix timings on synthetic data, including a 500,000-message Inbox with 5,000 senders:
+
+| Step | 50,000 messages / 5,000 senders | 500,000 messages / 5,000 senders |
+| --- | --- | --- |
+| Save one 400-header chunk on the already-filled cache | 0.006 s | 0.042 s |
+| Build sender list (`list_senders`) | 0.094 s | 0.837 s |
+| Search sender list (`sender00042`) | 0.164 s | 1.557 s |
+| Sort sender list by size | 0.092 s | 0.840 s |
+| Select one sender (cache query) | 0.000 s | 0.001 s |
+| Full `refresh_views()` | 0.219 s | 1.389 s |
+| Select that sender in the UI | 0.025 s | 0.257 s |
+
+Search is slower than a plain rebuild because Quick Filter also scans subjects. At 500,000 messages the full window rebuild is about 1.4 seconds, mostly the sender-list scan plus drawing 5,000 Treeview rows. That is slower than a small mailbox, and still usable; the old per-sender scan would not have finished a refresh at this size in any practical time.
+
+This work stays on `cursor/sender-list-refresh-perf-38c5` and is proposed as its own pull request on top of PR #3. It should land after PR #3, or be rebased onto `main` if PR #3 is merged first.
