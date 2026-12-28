@@ -83,7 +83,10 @@ class SpamCleanerController:
         if not self.account_key:
             return []
         groups = self.cache.list_senders(self.account_key, self.folder.value)
-        subjects = self.cache.subjects_by_sender(self.account_key, self.folder.value)
+        subjects: dict[str, list[str]] = {}
+        if (self.query or "").strip():
+            # Subject text is only needed when the Quick Filter is active.
+            subjects = self.cache.subjects_by_sender(self.account_key, self.folder.value)
         filtered = filter_senders(groups, self.query, subjects)
         return sort_senders(filtered, self.sort_key)
 
@@ -94,17 +97,33 @@ class SpamCleanerController:
     ) -> list[SpamMessage]:
         if not self.account_key:
             return []
-        messages = self.cache.list_messages(
+        query = (self.query or "").strip()
+        if query:
+            # Filtering is a substring match across sender, name, and subject,
+            # so the matching rows still have to be scanned in Python.
+            messages = self.cache.list_messages(
+                self.account_key,
+                self.folder.value,
+                sender_emails=sender_emails,
+                limit=None,
+            )
+            messages = filter_messages(messages, query)
+            messages = sort_messages(
+                messages, self.message_sort_column, self.message_sort_desc
+            )
+            if limit is not None:
+                return messages[:limit]
+            return messages
+        # The message pane only shows ``MESSAGE_LIST_LIMIT`` rows. Ask SQLite
+        # for that window instead of loading every header in a huge folder.
+        return self.cache.list_messages(
             self.account_key,
             self.folder.value,
             sender_emails=sender_emails,
-            limit=None,
+            limit=limit,
+            order_column=self.message_sort_column,
+            descending=self.message_sort_desc,
         )
-        messages = filter_messages(messages, self.query)
-        messages = sort_messages(messages, self.message_sort_column, self.message_sort_desc)
-        if limit is not None:
-            return messages[:limit]
-        return messages
 
     def indexed_count(self) -> int:
         if not self.account_key:

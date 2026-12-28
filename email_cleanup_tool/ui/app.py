@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Optional
@@ -25,6 +26,9 @@ from .dialogs import ConnectionDialog, DeleteConfirmDialog, confirm_exact_delete
 from .styles import COLORS, apply_style
 
 ALL_SENDERS_IID = "__all_senders__"
+# Incremental chunk saves can arrive faster than a full pane rebuild.
+# Coalesce those refreshes and paint at most this often while a load runs.
+VIEW_REFRESH_MIN_INTERVAL_S = 0.4
 
 
 class SpamCleanerApp:
@@ -48,6 +52,8 @@ class SpamCleanerApp:
         self._busy = False
         self._selected_message_id: Optional[str] = None
         self._body_cache: dict[str, str] = {}
+        self._last_view_refresh = 0.0
+        self._view_refresh_pending = False
 
         self.folder_var = tk.StringVar(value="Inbox")
         self.page_size_var = tk.StringVar(value=str(DEFAULT_PAGE_SIZE))
@@ -283,12 +289,34 @@ class SpamCleanerApp:
 
     def _update_status(self) -> None:
         selected = self._selected_sender_emails()
-        messages = self.controller.cached_messages(selected or None)
+        selected_messages = 0
+        if selected:
+            selected_messages = len(self.controller.cached_messages(selected))
         self.status_var.set(
-            self.controller.status_summary(len(selected), len(messages) if selected else 0)
+            self.controller.status_summary(len(selected), selected_messages)
         )
 
+    def _request_refresh(self) -> None:
+        """Ask the Tk thread to rebuild the panes after a cache write."""
+        self._ui_queue.put(("refresh", None))
+
+    def _apply_view_refresh(self, *, force: bool) -> None:
+        now = time.monotonic()
+        if (
+            not force
+            and self._busy
+            and self._last_view_refresh
+            and (now - self._last_view_refresh) < VIEW_REFRESH_MIN_INTERVAL_S
+        ):
+            self._view_refresh_pending = True
+            return
+        self.refresh_views()
+        self._last_view_refresh = now
+        self._view_refresh_pending = False
+
     def _poll_queue(self) -> None:
+        saw_refresh = False
+        force_refresh = False
         try:
             while True:
                 kind, payload = self._ui_queue.get_nowait()
@@ -297,18 +325,24 @@ class SpamCleanerApp:
                 elif kind == "done":
                     self._set_busy(False)
                     self.progress_var.set(payload or "")
-                    self.refresh_views()
+                    force_refresh = True
                 elif kind == "error":
                     self._set_busy(False)
                     self.progress_var.set("")
                     messagebox.showerror("Operation failed", str(payload), parent=self.root)
-                    self.refresh_views()
+                    force_refresh = True
                 elif kind == "info":
                     messagebox.showinfo("Email Cleanup Tool", str(payload), parent=self.root)
                 elif kind == "refresh":
-                    self.refresh_views()
+                    saw_refresh = True
         except queue.Empty:
             pass
+        if force_refresh:
+            # Always paint the finished state, even if a throttled refresh
+            # was skipped a moment earlier.
+            self._apply_view_refresh(force=True)
+        elif saw_refresh or self._view_refresh_pending:
+            self._apply_view_refresh(force=False)
         self.root.after(80, self._poll_queue)
 
     def _run_background(self, work, done_message: str = "") -> None:
@@ -387,9 +421,9 @@ class SpamCleanerApp:
                     resume=False,
                     progress=self._progress,
                     cancelled=self._cancel.is_set,
-                    on_saved=lambda: self._ui_queue.put(("refresh", None)),
+                    on_saved=self._request_refresh,
                 )
-            self._ui_queue.put(("refresh", None))
+            self._request_refresh()
 
         self._run_background(work, "Connected")
 
@@ -439,7 +473,7 @@ class SpamCleanerApp:
             # First load uses the configured header count. Later Refresh calls
             # still fetch a page of that size: new mail if the index is complete,
             # otherwise the next older window.
-            saved = lambda: self._ui_queue.put(("refresh", None))
+            saved = self._request_refresh
             if self.controller.indexed_count() == 0:
                 self.controller.load_page(
                     resume=False, progress=self._progress, cancelled=self._cancel.is_set, on_saved=saved
@@ -473,7 +507,7 @@ class SpamCleanerApp:
                 resume=True,
                 progress=self._progress,
                 cancelled=self._cancel.is_set,
-                on_saved=lambda: self._ui_queue.put(("refresh", None)),
+                on_saved=self._request_refresh,
             )
 
         self._run_background(work, "Page loaded")
@@ -487,7 +521,7 @@ class SpamCleanerApp:
             self.controller.preload_until_complete(
                 progress=self._progress,
                 cancelled=self._cancel.is_set,
-                on_saved=lambda: self._ui_queue.put(("refresh", None)),
+                on_saved=self._request_refresh,
             )
 
         self._run_background(work, "Pre-load finished")

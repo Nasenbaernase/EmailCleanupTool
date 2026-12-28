@@ -37,6 +37,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_sender
     ON messages (account_key, folder, sender_email);
 CREATE INDEX IF NOT EXISTS idx_messages_timestamp
     ON messages (account_key, folder, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_sender_timestamp
+    ON messages (account_key, folder, sender_email, timestamp DESC);
 
 CREATE TABLE IF NOT EXISTS sync_state (
     account_key TEXT NOT NULL,
@@ -63,6 +65,22 @@ def _parse_iso(value: str) -> Optional[datetime]:
         return None
 
 
+def _message_order_sql(order_column: str, descending: bool) -> str:
+    """Whitelist ORDER BY fragments so callers cannot inject SQL."""
+    direction = "DESC" if descending else "ASC"
+    column = (order_column or "date").lower()
+    if column == "subject":
+        return f"subject COLLATE NOCASE {direction}, timestamp DESC"
+    if column in {"from", "sender"}:
+        return (
+            "CASE WHEN TRIM(display_name) != '' THEN display_name ELSE sender_email END "
+            f"COLLATE NOCASE {direction}, sender_email COLLATE NOCASE {direction}"
+        )
+    if column in {"size", "size_bytes"}:
+        return f"size_bytes {direction}, timestamp DESC"
+    return f"timestamp {direction}"
+
+
 class HeaderCache:
     """Thread-safe SQLite store for lightweight message headers.
 
@@ -81,6 +99,7 @@ class HeaderCache:
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._ensure_size_column_locked()
+            self._ensure_indexes_locked()
             self._conn.commit()
 
     def _ensure_size_column_locked(self) -> None:
@@ -92,6 +111,19 @@ class HeaderCache:
             self._conn.execute(
                 "ALTER TABLE messages ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0"
             )
+
+    def _ensure_indexes_locked(self) -> None:
+        """Create indexes added after the first cache schema.
+
+        ``CREATE INDEX IF NOT EXISTS`` is safe on existing databases and
+        leaves every cached header row in place.
+        """
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_messages_sender_timestamp
+                ON messages (account_key, folder, sender_email, timestamp DESC)
+            """
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -201,62 +233,58 @@ class HeaderCache:
         return ids
 
     def list_senders(self, account_key: str, folder: str) -> list[SenderGroup]:
+        """Return one aggregate row per sender.
+
+        Walks the folder once, newest message first. Display names, counts,
+        sizes, and latest dates match the old per-sender queries, without
+        scanning the folder again for every address.
+        """
+        buckets: dict[str, dict] = {}
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT
-                    sender_email,
-                    COUNT(*) AS cnt,
-                    MAX(timestamp) AS latest_ts,
-                    COALESCE(SUM(size_bytes), 0) AS total_size
+                SELECT sender_email, display_name, date_iso, timestamp, size_bytes
                 FROM messages
                 WHERE account_key=? AND folder=?
-                GROUP BY sender_email
+                ORDER BY timestamp DESC
                 """,
                 (account_key, folder),
-            ).fetchall()
-            groups: list[SenderGroup] = []
+            )
             for row in rows:
                 email = row["sender_email"]
-                name_rows = self._conn.execute(
-                    """
-                    SELECT display_name, timestamp
-                    FROM messages
-                    WHERE account_key=? AND folder=? AND sender_email=?
-                    ORDER BY timestamp DESC
-                    """,
-                    (account_key, folder, email),
-                ).fetchall()
-                names: list[str] = []
-                seen: set[str] = set()
-                primary = ""
-                latest_iso_row = self._conn.execute(
-                    """
-                    SELECT date_iso FROM messages
-                    WHERE account_key=? AND folder=? AND sender_email=?
-                    ORDER BY timestamp DESC LIMIT 1
-                    """,
-                    (account_key, folder, email),
-                ).fetchone()
-                for name_row in name_rows:
-                    name = (name_row["display_name"] or "").strip()
-                    if name and name.lower() not in seen:
-                        seen.add(name.lower())
-                        names.append(name)
-                        if not primary:
-                            primary = name
-                latest = _parse_iso(latest_iso_row["date_iso"] if latest_iso_row else "")
-                groups.append(
-                    SenderGroup(
-                        email=email,
-                        display_name=primary,
-                        display_names=names,
-                        count=int(row["cnt"]),
-                        latest_date=latest,
-                        latest_timestamp=float(row["latest_ts"] or 0),
-                        size_bytes=int(row["total_size"] or 0),
-                    )
+                bucket = buckets.get(email)
+                if bucket is None:
+                    bucket = {
+                        "count": 0,
+                        "size_bytes": 0,
+                        "latest_ts": float(row["timestamp"] or 0),
+                        "latest_iso": row["date_iso"] or "",
+                        "names": [],
+                        "seen": set(),
+                        "primary": "",
+                    }
+                    buckets[email] = bucket
+                bucket["count"] += 1
+                bucket["size_bytes"] += int(row["size_bytes"] or 0)
+                name = (row["display_name"] or "").strip()
+                if name and name.lower() not in bucket["seen"]:
+                    bucket["seen"].add(name.lower())
+                    bucket["names"].append(name)
+                    if not bucket["primary"]:
+                        bucket["primary"] = name
+        groups: list[SenderGroup] = []
+        for email, bucket in buckets.items():
+            groups.append(
+                SenderGroup(
+                    email=email,
+                    display_name=bucket["primary"],
+                    display_names=list(bucket["names"]),
+                    count=int(bucket["count"]),
+                    latest_date=_parse_iso(bucket["latest_iso"]),
+                    latest_timestamp=float(bucket["latest_ts"]),
+                    size_bytes=int(bucket["size_bytes"]),
                 )
+            )
         return groups
 
     def subjects_by_sender(self, account_key: str, folder: str) -> dict[str, list[str]]:
@@ -279,6 +307,8 @@ class HeaderCache:
         folder: str,
         sender_emails: Optional[Sequence[str]] = None,
         limit: Optional[int] = None,
+        order_column: str = "date",
+        descending: bool = True,
     ) -> list[SpamMessage]:
         sql = """
             SELECT msg_id, sender_email, display_name, subject, date_iso, timestamp, size_bytes
@@ -290,7 +320,7 @@ class HeaderCache:
             placeholders = ",".join("?" for _ in sender_emails)
             sql += f" AND sender_email IN ({placeholders})"
             params.extend(sender_emails)
-        sql += " ORDER BY timestamp DESC"
+        sql += " ORDER BY " + _message_order_sql(order_column, descending)
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))
