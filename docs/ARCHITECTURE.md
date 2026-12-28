@@ -2,6 +2,8 @@
 
 Email Cleanup Tool is a local Tkinter desktop app. All mailbox access goes through a small backend interface so Demo, IMAP, and Gmail API share one GUI and one controller.
 
+![Email Cleanup Tool architecture diagram](email-cleanup-tool-architecture.png)
+
 ## Module layout
 
 | Path | Role |
