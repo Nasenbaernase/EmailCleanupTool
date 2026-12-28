@@ -444,3 +444,35 @@ python3 -m pytest --override-ini addopts= -q
 ```
 
 Result: **97 passed**. New tests cover stale background results, the running-flag overlap, snapshot compute without mutating the controller, filtered-out sender fallback, pending-refresh bookkeeping, Unicode Quick Filter, empty new-mail refresh, and UIDNEXT fallback when the highest-UID fetch fails.
+
+## Tk refresh coordination after real UI testing (2026-12-28)
+
+The owner ran the real Tk window and found remaining refresh bugs. These fixes stay on PR #4.
+
+### What was wrong
+
+- Tk delivers `<<TreeviewSelect>>` after paint, when `_suppress_sender_select` is already false. The delayed event re-queried messages and bumped the view generation, which could invalidate the next background job.
+- Selecting a sender while a background Quick Filter was running discarded the search. The sender list stayed unfiltered and `controller.query` became empty.
+- After a background job finished, a pending load refresh restarted immediately and skipped the adaptive interval.
+- If a search arrived while another background job was running and nothing was loading, the poll loop ran a synchronous `refresh_views()` on the Tk thread.
+- Changing the message-column sort during an in-flight job could be overwritten by a pane computed with the old sort.
+- `get_sync_state` used the long-read lock, so preload waited behind UI scans. Cache generation was also bumped before commit, so a reader could cache pre-commit rows under the new generation.
+
+### What changed
+
+- Painting remembers the selection it restored. A later selection event for that same selection is ignored.
+- Selecting a sender no longer cancels an in-flight filter. The filter result is kept, and the message pane is recomputed for the current selection.
+- A finished background job restarts an interactive search promptly, but load-driven refreshes stay on the adaptive throttle.
+- Interactive searches stay on the background path even when the app is idle.
+- A view result is applied only when query, sender sort, folder, and message-column sort still match the UI. Otherwise the refresh is rescheduled.
+- Preload sync-state reads use the write connection again. Cache generation is bumped after commit. The sender-group cache stores its generation token and groups together, and it does not cache a scan if the generation changed while the scan ran.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **102 passed**.
+
+A real Tk event-loop smoke test typed a Quick Filter, selected a sender while the background compute was running, and clicked around afterward. The filtered sender list and `controller.query` stayed in place.
