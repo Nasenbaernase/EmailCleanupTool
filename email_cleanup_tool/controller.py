@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
@@ -44,8 +45,8 @@ class SpamCleanerController:
         self.sort_key: SortKey = SortKey.COUNT_DESC
         self.message_sort_column: str = "date"
         self.message_sort_desc: bool = True
-        self._sender_groups_cache: Optional[list[SenderGroup]] = None
-        self._sender_groups_token: Optional[tuple[str, str, int]] = None
+        self._sender_groups_cache: Optional[tuple[tuple[str, str, int], list[SenderGroup]]] = None
+        self._sender_groups_lock = threading.Lock()
 
     def close(self) -> None:
         if self.backend is not None:
@@ -84,11 +85,17 @@ class SpamCleanerController:
     def _all_sender_groups(self, folder: Optional[FolderId] = None) -> list[SenderGroup]:
         folder_id = folder or self.folder
         token = (self.account_key, folder_id.value, self.cache.generation)
-        if self._sender_groups_cache is not None and self._sender_groups_token == token:
-            return self._sender_groups_cache
+        with self._sender_groups_lock:
+            cached = self._sender_groups_cache
+            if cached is not None and cached[0] == token:
+                return cached[1]
+        gen_before = self.cache.generation
         groups = self.cache.list_senders(self.account_key, folder_id.value)
-        self._sender_groups_cache = groups
-        self._sender_groups_token = token
+        gen_after = self.cache.generation
+        token = (self.account_key, folder_id.value, gen_after)
+        if gen_before == gen_after:
+            with self._sender_groups_lock:
+                self._sender_groups_cache = (token, groups)
         return groups
 
     def cached_sender_groups(

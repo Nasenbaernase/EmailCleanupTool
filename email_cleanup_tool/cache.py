@@ -198,9 +198,11 @@ class HeaderCache:
                 rows,
             )
             self._remember_ids_locked(account_key, folder, [message.msg_id for message in messages])
-            self._generation += 1
             self._refresh_indexed_count_locked(account_key, folder)
             self._conn.commit()
+            # Bump only after commit so a WAL reader cannot cache pre-commit
+            # rows under the new generation.
+            self._generation += 1
         return len(rows)
 
     def delete_messages(
@@ -226,9 +228,9 @@ class HeaderCache:
                 )
                 deleted += cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
             self._forget_ids_locked(account_key, folder, msg_ids)
-            self._generation += 1
             self._refresh_indexed_count_locked(account_key, folder)
             self._conn.commit()
+            self._generation += 1
         return deleted
 
     def delete_sender_messages(
@@ -262,9 +264,9 @@ class HeaderCache:
                         [account_key, folder, *chunk],
                     )
             self._forget_ids_locked(account_key, folder, ids)
-            self._generation += 1
             self._refresh_indexed_count_locked(account_key, folder)
             self._conn.commit()
+            self._generation += 1
         return ids
 
     def list_senders(self, account_key: str, folder: str) -> list[SenderGroup]:
@@ -480,8 +482,10 @@ class HeaderCache:
         return int(row["n"] if row else 0)
 
     def get_sync_state(self, account_key: str, folder: str) -> SyncState:
-        with self._read_lock:
-            row = self._read_conn.execute(
+        # Preload bookkeeping stays on the write connection so a long UI scan
+        # on the reader cannot stall every page.
+        with self._lock:
+            row = self._conn.execute(
                 """
                 SELECT * FROM sync_state WHERE account_key=? AND folder=?
                 """,
