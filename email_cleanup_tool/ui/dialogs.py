@@ -47,7 +47,7 @@ class ConnectionDialog(tk.Toplevel):
         mode = ttk.Combobox(
             body,
             textvariable=self.mode,
-            values=("Demo Mode", IMAP_MODE, "Gmail API (OAuth 2.0)"),
+            values=("Demo Mode", "Gmail (Google sign-in)", IMAP_MODE),
             state="readonly",
             width=36,
         )
@@ -182,7 +182,7 @@ class ConnectionDialog(tk.Toplevel):
                     "Leave Spam/Trash blank to auto-detect folders. The password is never logged."
                 )
             )
-        elif mode.startswith("Gmail API"):
+        elif mode.startswith("Gmail"):
             self.oauth_label.grid(row=2, column=0, sticky="w")
             self.oauth_entry.grid(row=2, column=1, sticky="ew", pady=4)
             self.oauth_browse.grid(row=2, column=2, padx=(6, 0))
@@ -194,8 +194,11 @@ class ConnectionDialog(tk.Toplevel):
                 )
             self.hint.configure(
                 text=(
-                    "Browse to the Desktop credentials.json from Google Cloud Console, "
-                    "then Connect. A browser window will ask you to sign in."
+                    "Recommended for Gmail, including very large mailboxes. Browse to the "
+                    "Desktop credentials.json, then Connect. Google will ask to "
+                    "“Read, compose, send, and permanently delete all your email from Gmail.” "
+                    "This app never sends mail. A previous token.json from Gmail API mode "
+                    "cannot be reused; sign in again if asked."
                     + extra
                 )
             )
@@ -233,7 +236,7 @@ class ConnectionDialog(tk.Toplevel):
                     "trash_folder": self.trash_folder.get().strip(),
                 }
             )
-        elif mode.startswith("Gmail API"):
+        elif mode.startswith("Gmail"):
             path = self.credentials.get().strip()
             if not path or not Path(path).is_file():
                 messagebox.showerror(

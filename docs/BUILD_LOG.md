@@ -218,3 +218,50 @@ The owner asked to add the architecture diagram to the repository so the design 
 - Application code was not modified.
 
 The diagram shows the Tkinter GUI, controller, SQLite header cache, and pluggable Demo / IMAP / Gmail API backends.
+
+## Gmail IMAP Google sign-in replaces the Gmail API (2026-12-28)
+
+The owner asked to stop using the Gmail REST API. Fast bulk loading is a must-have for mailboxes around 500,000 messages, and the REST quota (6,000 units per minute per user, 20 units per metadata `messages.get`) cannot keep up. Outlook and Thunderbird talk to Gmail over IMAP. This change does the same: `imap.gmail.com` with Google OAuth 2.0 and SASL XOAUTH2.
+
+### Why the Gmail API was replaced
+
+- Header loading over REST hit `403 rateLimitExceeded` / “Quota exceeded … Units per minute per user”.
+- Pacing REST requests would make a 500,000-message index take many hours.
+- IMAP can fetch thousands of header-only records without that per-minute REST budget.
+- The owner asked to remove the Gmail API connection entirely, including the 250 default and the REST time-estimate warning.
+
+### What changed
+
+- Added `GmailImapOAuthBackend`: Desktop `credentials.json`, scope `https://mail.google.com/` plus OpenID email, token file `token-imap.json`.
+- A leftover `token.json` that only has `gmail.modify` is ignored; the app asks the user to sign in again instead of failing.
+- The Gmail address for XOAUTH2 comes from the ID token or OpenID userinfo, not from the Gmail API.
+- Connect dialog mode **Gmail (Google sign-in)** is the recommended Gmail path. Demo and password IMAP stay available.
+- Default header count stays **1000**.
+- IMAP loading: first page uses sequence `FETCH` of the newest N messages (no `UID SEARCH ALL`); later pages use a UID window; header chunks are 400; consecutive UIDs collapse to ranges; `BODY.PEEK` so mail is not marked read.
+- Dropped IMAP connections reconnect. OAuth access tokens refresh, including after Gmail’s ~1 hour IMAP OAuth session.
+- Headers save to SQLite as each chunk arrives. Resume skips cached UIDs, does not skip unfetched messages, and does not mark the folder complete early.
+- Permanent delete on this connection needs no second consent; both confirmation dialogs stay, and Move to Trash stays the default.
+- Removed `backends/gmail_api.py`, Gmail REST helpers, Gmail API tests, and `google-api-python-client` from the OAuth extras.
+- Docs now describe only IMAP + Google sign-in, including the Test users link [https://console.developers.google.com/auth/audience](https://console.developers.google.com/auth/audience), the consent text about sending mail (the app never sends), and the Gmail **Folder size limits** setting. `docs/ARCHITECTURE.md` notes that the embedded PNG still shows Gmail API.
+
+Gmail API enablement: the IMAP protocol does not call REST. Cloud Console often hides Gmail scopes until the Gmail API is enabled, so the setup guide says to enable it only if `https://mail.google.com/` is missing from Data Access.
+
+Old `gmail-api:` cache rows are left in SQLite. They use a different account key and REST message ids, so they are not mixed into IMAP UID deletes.
+
+### Files touched
+
+- `email_cleanup_tool/oauth.py`, `paths.py`, `cli.py`, `controller.py`, `queries.py`, `models.py`
+- `email_cleanup_tool/backends/gmail_imap.py`, `imap.py`, `demo.py`, `base.py`, `__init__.py`
+- `email_cleanup_tool/ui/app.py`, `dialogs.py`
+- `tests/fakes.py`, `test_oauth.py`, `test_gmail_imap_oauth.py`, `test_imap_loading.py`, `test_imap_backend.py`, `test_header_limit.py`, `test_queries.py`, `test_packaging.py`
+- `requirements-oauth.txt`, `requirements.txt`, `pyproject.toml`, `packaging/email_cleanup_tool.spec`, `scripts/build_windows_exe.bat`, `.gitignore`
+- `README.md`, `docs/GMAIL_OAUTH_SETUP.md`, `docs/ARCHITECTURE.md`, `docs/BUILD_LOG.md`
+- Removed `email_cleanup_tool/backends/gmail_api.py` and `tests/test_gmail_api_backend.py`
+
+### Commands and results
+
+```bash
+python3 -m pytest -q
+```
+
+Result: **68 passed**. Tests are offline: mocked IMAP, mocked XOAUTH2, Demo data. Live Google sign-in was not exercised here.

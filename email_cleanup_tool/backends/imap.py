@@ -6,7 +6,7 @@ import email
 import imaplib
 import re
 from email.message import Message
-from typing import Callable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 from ..headers import decode_mime_header, parse_date_header, parse_from_header, snippet_from_text
 from ..models import (
@@ -167,6 +167,23 @@ def _strip_html(html: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def compact_uid_set(uids: Sequence[int] | Iterable[int]) -> str:
+    """Turn UIDs into an IMAP set, collapsing consecutive runs to ranges."""
+    ordered = sorted({int(uid) for uid in uids})
+    if not ordered:
+        return ""
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for uid in ordered[1:]:
+        if uid == prev + 1:
+            prev = uid
+            continue
+        ranges.append(f"{start}:{prev}" if start != prev else str(start))
+        start = prev = uid
+    ranges.append(f"{start}:{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
 def parse_header_bytes(header_bytes: bytes) -> dict[str, str]:
     parsed = email.message_from_bytes(header_bytes or b"")
     return {
@@ -253,6 +270,8 @@ class ImapBackend(SpamBackend):
         self._trash_name: Optional[str] = None
         self._selected: Optional[str] = None
         self._capabilities: set[str] = set()
+        self._uid_cache: dict[str, list[int]] = {}
+        self._session_wanted = False
 
     def is_gmail_host(self) -> bool:
         return self.host.lower() in GMAIL_HOSTS
@@ -272,10 +291,9 @@ class ImapBackend(SpamBackend):
             raise BackendError("Enter the mailbox password or App Password.")
         try:
             client = self._open_client()
-            typ, _ = client.login(self.username, self._password)
-            if typ != "OK":
-                raise BackendError("IMAP login failed. Check the username and password.")
+            self._login_client(client)
             self._imap = client
+            self._session_wanted = True
             self._load_capabilities()
             self._discover_folders()
         except BackendError:
@@ -308,10 +326,17 @@ class ImapBackend(SpamBackend):
                 starttls()
         return client
 
+    def _login_client(self, client) -> None:
+        typ, _ = client.login(self.username, self._password)
+        if typ != "OK":
+            raise BackendError("IMAP login failed. Check the username and password.")
+
     def disconnect(self) -> None:
         client = self._imap
         self._imap = None
         self._selected = None
+        self._uid_cache.clear()
+        self._session_wanted = False
         if client is None:
             return
         try:
@@ -332,9 +357,72 @@ class ImapBackend(SpamBackend):
         return f"{self.username} @ {self.host}"
 
     def _client(self):
+        self._ensure_session()
         if self._imap is None:
             raise BackendError("Not connected to the IMAP server.")
         return self._imap
+
+    def _ensure_session(self) -> None:
+        """Reconnect when the socket dropped. Subclasses refresh OAuth first."""
+        if self._imap is not None:
+            return
+        if not self._session_wanted:
+            raise BackendError("Not connected to the IMAP server.")
+        self._reconnect()
+
+    def _reconnect(self) -> None:
+        mailbox = self._selected
+        folders = dict(self._folder_names)
+        trash = self._trash_name
+        client_old = self._imap
+        self._imap = None
+        if client_old is not None:
+            try:
+                client_old.logout()
+            except Exception:
+                try:
+                    client_old.shutdown()
+                except Exception:
+                    pass
+        client = self._open_client()
+        self._login_client(client)
+        self._imap = client
+        self._session_wanted = True
+        self._load_capabilities()
+        self._folder_names = folders
+        self._trash_name = trash
+        if not self._folder_names:
+            self._discover_folders()
+        if mailbox:
+            self._select(mailbox)
+
+    def _is_disconnect_error(self, exc: BaseException) -> bool:
+        if isinstance(exc, (imaplib.IMAP4.abort, OSError, EOFError, BrokenPipeError)):
+            return True
+        text = str(exc).lower()
+        needles = (
+            "eof",
+            "socket error",
+            "connection reset",
+            "broken pipe",
+            "timed out",
+            "session expired",
+            "please re-authenticate",
+            "authenticationfailed",
+            "invalid credentials",
+        )
+        return any(needle in text for needle in needles)
+
+    def _with_reconnect(self, action: Callable[[], object]):
+        try:
+            return action()
+        except Exception as exc:
+            if not self._is_disconnect_error(exc):
+                raise
+            self._imap = None
+            self._session_wanted = True
+            self._reconnect()
+            return action()
 
     def _load_capabilities(self) -> None:
         client = self._client()
@@ -387,26 +475,43 @@ class ImapBackend(SpamBackend):
         return self._folder_names[folder]
 
     def _select(self, mailbox: str) -> int:
-        client = self._client()
-        typ, data = client.select(f'"{mailbox}"' if " " in mailbox or "/" in mailbox or "." in mailbox else mailbox)
-        if typ != "OK":
-            typ, data = client.select(f'"{mailbox}"')
-        if typ != "OK":
-            raise BackendError(f"Could not open IMAP folder {mailbox}.")
-        self._selected = mailbox
-        try:
-            return int(data[0])
-        except (TypeError, ValueError, IndexError):
-            return 0
+        def _do_select():
+            client = self._client()
+            typ, data = client.select(
+                f'"{mailbox}"' if " " in mailbox or "/" in mailbox or "." in mailbox else mailbox
+            )
+            if typ != "OK":
+                typ, data = client.select(f'"{mailbox}"')
+            if typ != "OK":
+                raise BackendError(f"Could not open IMAP folder {mailbox}.")
+            self._selected = mailbox
+            try:
+                return int(data[0])
+            except (TypeError, ValueError, IndexError):
+                return 0
+
+        return int(self._with_reconnect(_do_select) or 0)
 
     def _uid_search(self, criteria: str) -> list[int]:
-        client = self._client()
-        typ, data = client.uid("SEARCH", None, criteria)
-        if typ != "OK" or not data or data[0] is None:
-            return []
-        raw = data[0]
-        text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
-        return [int(token) for token in text.split() if token.isdigit()]
+        def _do_search():
+            client = self._client()
+            typ, data = client.uid("SEARCH", None, criteria)
+            if typ != "OK" or not data or data[0] is None:
+                return []
+            raw = data[0]
+            text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+            return [int(token) for token in text.split() if token.isdigit()]
+
+        return list(self._with_reconnect(_do_search) or [])
+
+    def _cached_uids(self, mailbox: str, criteria: str) -> list[int]:
+        key = f"{mailbox}|{criteria}"
+        cached = self._uid_cache.get(key)
+        if cached is not None:
+            return list(cached)
+        found = self._uid_search(criteria)
+        self._uid_cache[key] = list(found)
+        return found
 
     def fetch_page(
         self,
@@ -416,10 +521,18 @@ class ImapBackend(SpamBackend):
         progress: Optional[ProgressCallback] = None,
         cancelled: Optional[CancelCallback] = None,
         newer_than_uid: Optional[str] = None,
+        skip_ids: Optional[set[str]] = None,
+        on_messages: Optional[Callable[[Sequence[SpamMessage]], None]] = None,
     ) -> PageResult:
         mailbox = self.folder_name(folder)
         total = self._select(mailbox)
         page_size = max(1, int(page_size))
+        cached_ids = skip_ids or set()
+
+        window: list[int] = []
+        complete = False
+        used_sequence_fetch = False
+        sequence_messages: list[SpamMessage] = []
 
         if newer_than_uid and str(newer_than_uid).isdigit():
             uids = self._uid_search(f"UID {int(newer_than_uid) + 1}:*")
@@ -427,30 +540,68 @@ class ImapBackend(SpamBackend):
             uids.sort(reverse=True)
             window = uids[:page_size]
             complete = True
-            next_oldest = cursor.oldest_uid if cursor else None
-        else:
-            if cursor and cursor.oldest_uid and str(cursor.oldest_uid).isdigit():
-                uids = self._uid_search(f"UID 1:{int(cursor.oldest_uid) - 1}")
-            else:
-                uids = self._uid_search("ALL")
+        elif cursor and cursor.oldest_uid and str(cursor.oldest_uid).isdigit():
+            uids = self._cached_uids(mailbox, f"UID 1:{int(cursor.oldest_uid) - 1}")
+            uids = [uid for uid in uids if uid < int(cursor.oldest_uid)]
             uids.sort(reverse=True)
             window = uids[:page_size]
             complete = len(uids) <= page_size
-            next_oldest = str(window[-1]) if window else (cursor.oldest_uid if cursor else None)
+        elif total > 0:
+            # Newest page: FETCH the last N sequence numbers. Avoids enumerating
+            # every UID in a 500,000-message mailbox just to load the first page.
+            start_seq = max(1, total - page_size + 1)
+            try:
+                sequence_messages = self._fetch_headers_by_sequence(start_seq, total)
+                sequence_messages.sort(key=lambda item: int(item.msg_id), reverse=True)
+                window = [int(item.msg_id) for item in sequence_messages]
+                used_sequence_fetch = True
+                complete = total <= page_size
+            except Exception:
+                used_sequence_fetch = False
+                sequence_messages = []
+        if not window and not used_sequence_fetch:
+            uids = self._cached_uids(mailbox, "ALL")
+            uids.sort(reverse=True)
+            window = uids[:page_size]
+            complete = len(uids) <= page_size
 
         messages: list[SpamMessage] = []
+        fetched_uids: list[int] = []
+        cancelled_now = False
+        by_uid = {int(item.msg_id): item for item in sequence_messages}
+
         for start in range(0, len(window), FETCH_CHUNK):
             if cancelled and cancelled():
+                cancelled_now = True
                 complete = False
                 break
             chunk = window[start : start + FETCH_CHUNK]
-            messages.extend(self._fetch_headers(chunk))
+            need = [uid for uid in chunk if str(uid) not in cached_ids]
+            loaded_chunk: list[SpamMessage] = []
+            if used_sequence_fetch:
+                loaded_chunk = [by_uid[uid] for uid in need if uid in by_uid]
+            elif need:
+                loaded_chunk = self._fetch_headers(need)
+            # Keep newest-first order matching the window.
+            loaded_map = {int(item.msg_id): item for item in loaded_chunk}
+            ordered = [loaded_map[uid] for uid in chunk if uid in loaded_map]
+            messages.extend(ordered)
+            fetched_uids.extend(chunk)
+            if on_messages and ordered:
+                on_messages(ordered)
             if progress:
-                progress(f"Loaded {len(messages)} / {len(window)}...", len(messages), total or len(window))
+                progress(
+                    f"Loaded {len(fetched_uids)} / {len(window)}...",
+                    len(fetched_uids),
+                    total or len(window),
+                )
+
+        if cancelled_now:
+            complete = False
 
         newest = None
         if window:
-            newest = str(max(window))
+            newest = str(window[0])
         elif cursor:
             newest = cursor.newest_uid
         if newer_than_uid and cursor and cursor.newest_uid:
@@ -459,37 +610,70 @@ class ImapBackend(SpamBackend):
             except ValueError:
                 pass
 
+        if newer_than_uid:
+            next_oldest = cursor.oldest_uid if cursor else None
+        elif fetched_uids:
+            next_oldest = str(min(fetched_uids))
+        else:
+            next_oldest = cursor.oldest_uid if cursor else None
+
+        # Refresh of newer mail must not move the older-mail cursor, and a
+        # cancelled newer-mail pass must keep the previous newest UID.
+        if newer_than_uid and cancelled_now and cursor:
+            newest = cursor.newest_uid
+
         return PageResult(
             messages=messages,
             cursor=PageCursor(
-                oldest_uid=None if newer_than_uid else next_oldest,
+                oldest_uid=next_oldest,
                 newest_uid=newest or (cursor.newest_uid if cursor else None),
-                complete=complete and not (cancelled and cancelled()),
+                complete=complete and not cancelled_now,
             ),
             estimated_total=total,
             fetched_count=len(messages),
         )
 
+    def _header_fetch_specs(self) -> list[str]:
+        # Listing only needs size + From/Subject/Date. BODY.PEEK leaves \\Seen unchanged.
+        return ["(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"]
+
+    def _fetch_headers_by_sequence(self, start_seq: int, end_seq: int) -> list[SpamMessage]:
+        def _do_fetch():
+            client = self._client()
+            spec = self._header_fetch_specs()[0]
+            fetch = getattr(client, "fetch", None)
+            if not callable(fetch):
+                raise BackendError("IMAP FETCH by sequence number is not available.")
+            typ, data = fetch(f"{int(start_seq)}:{int(end_seq)}", spec)
+            if typ != "OK" or not data:
+                raise BackendError("IMAP FETCH for message headers failed.")
+            return self._parse_header_fetch(data)
+
+        return list(self._with_reconnect(_do_fetch) or [])
+
     def _fetch_headers(self, uids: Sequence[int]) -> list[SpamMessage]:
         if not uids:
             return []
-        client = self._client()
-        uid_set = ",".join(str(uid) for uid in uids)
-        fetch_sets = ["(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"]
-        if self.is_gmail_account() or self._has_capability("X-GM-EXT-1"):
-            fetch_sets.insert(0, "(UID RFC822.SIZE X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
-        data = None
-        typ = "NO"
-        for spec in fetch_sets:
-            try:
-                typ, data = client.uid("FETCH", uid_set, spec)
-            except Exception:
-                typ, data = "NO", None
-            if typ == "OK" and data:
-                break
-        if typ != "OK" or not data:
-            raise BackendError("IMAP FETCH for message headers failed.")
-        return self._parse_header_fetch(data)
+        uid_set = compact_uid_set(uids)
+
+        def _do_fetch():
+            client = self._client()
+            data = None
+            typ = "NO"
+            for spec in self._header_fetch_specs():
+                try:
+                    typ, data = client.uid("FETCH", uid_set, spec)
+                except Exception as exc:
+                    if self._is_disconnect_error(exc):
+                        raise
+                    typ, data = "NO", None
+                if typ == "OK" and data:
+                    break
+            if typ != "OK" or not data:
+                raise BackendError("IMAP FETCH for message headers failed.")
+            return self._parse_header_fetch(data)
+
+        return list(self._with_reconnect(_do_fetch) or [])
 
     def _parse_header_fetch(self, data: Sequence[object]) -> list[SpamMessage]:
         messages: list[SpamMessage] = []

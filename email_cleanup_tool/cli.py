@@ -15,7 +15,7 @@ import sys
 from typing import Optional
 
 from .backends.demo import DemoBackend
-from .backends.gmail_api import GmailApiBackend
+from .backends.gmail_imap import GmailImapOAuthBackend
 from .backends.imap import ImapBackend
 from .controller import SpamCleanerController
 from .models import FolderId
@@ -34,9 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("demo", "imap", "gmail-api"),
+        choices=("demo", "imap", "gmail"),
         default="demo",
-        help="Backend used by --preload (default: demo).",
+        help="Backend used by --preload (default: demo). gmail uses IMAP + Google sign-in.",
     )
     parser.add_argument(
         "--folder",
@@ -58,9 +58,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trash-folder", help="Optional Trash folder override.")
     parser.add_argument(
         "--credentials",
-        help="Path to Desktop OAuth credentials.json for Gmail API mode.",
+        help="Path to Desktop OAuth credentials.json for Gmail Google sign-in.",
     )
-    parser.add_argument("--token", help="Optional path to token.json.")
+    parser.add_argument("--token", help="Optional path to token-imap.json.")
     parser.add_argument(
         "--cache",
         help=f"SQLite cache path (default: {default_cache_path()}).",
@@ -102,7 +102,7 @@ def _make_backend(args: argparse.Namespace):
             trash_folder=args.trash_folder,
         )
     credentials = args.credentials or os.environ.get("GMAIL_CREDENTIALS") or "credentials.json"
-    return GmailApiBackend(credentials_path=credentials, token_path=args.token)
+    return GmailImapOAuthBackend(credentials_path=credentials, token_path=args.token)
 
 
 def run_preload(args: argparse.Namespace) -> int:

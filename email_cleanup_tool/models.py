@@ -1,7 +1,7 @@
 """Shared data models for messages, senders, paging, and deletion.
 
 The GUI, controller, cache, and backends all speak these dataclasses so a
-Demo mailbox, IMAP session, or Gmail API client can be swapped without
+Demo mailbox, IMAP session, or Gmail Google sign-in backend can be swapped without
 changing the rest of the app.
 """
 

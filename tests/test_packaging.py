@@ -12,7 +12,7 @@ def test_windows_packaging_files_exist_and_are_windowed():
 
     assert "console=False" in spec
     assert "EmailCleanupTool" in spec
-    assert "googleapiclient" in spec
+    assert "googleapiclient" not in spec
     assert "google_auth_oauthlib" in spec
     assert "tkinter" in spec
 

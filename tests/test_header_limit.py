@@ -8,13 +8,12 @@ import tkinter as tk
 import pytest
 
 from email_cleanup_tool.backends.demo import DemoBackend
-from email_cleanup_tool.backends.gmail_api import GmailApiBackend
 from email_cleanup_tool.backends.imap_gmail import ImapGmailBackend
 from email_cleanup_tool.controller import SpamCleanerController
 from email_cleanup_tool.models import DEFAULT_PAGE_SIZE, FolderId
 from email_cleanup_tool.ui import app as app_module
 from email_cleanup_tool.ui.app import SpamCleanerApp
-from tests.fakes import FakeGmailService, FakeIMAP, FakeImapMessage, gmail_message
+from tests.fakes import FakeIMAP, FakeImapMessage
 from tests.test_gui_layout import _tk_or_skip
 
 
@@ -121,28 +120,6 @@ def test_refresh_loads_headers_with_configured_count(cache_path):
 
     root.destroy()
     controller.close()
-
-
-def test_gmail_api_fetch_page_1000_uses_multiple_list_calls():
-    messages = [
-        gmail_message(
-            f"id{i}",
-            "spam@example.com",
-            f"Subject {i}",
-            "Sat, 20 Dec 2026 10:00:00 +0000",
-            2048,
-        )
-        for i in range(1000)
-    ]
-    service = FakeGmailService(messages)
-    backend = GmailApiBackend(service=service)
-    backend.connect()
-    page = backend.fetch_page(FolderId.SPAM, page_size=1000)
-    assert len(page.messages) == 1000
-    assert len(service.list_calls) >= 2
-    assert all(call["maxResults"] <= 500 for call in service.list_calls)
-    assert service.list_calls[0]["maxResults"] == 500
-    backend.disconnect()
 
 
 def test_demo_and_imap_honor_page_size_1000():

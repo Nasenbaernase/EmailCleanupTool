@@ -1,8 +1,8 @@
-# Gmail API OAuth 2.0 setup (beginner guide)
+# Gmail Google sign-in setup (beginner guide)
 
-This guide walks through creating a **Desktop** OAuth client so Email Cleanup Tool can sign in with Google’s official consent screen.
+This guide walks through creating a **Desktop** OAuth client so Email Cleanup Tool can sign in with Google and then talk to Gmail over **IMAP** (`imap.gmail.com`) using SASL XOAUTH2 — the same approach Outlook and Thunderbird use.
 
-You do **not** need this guide for Demo Mode or IMAP.
+You do **not** need this guide for Demo Mode or password / App Password IMAP.
 
 Google’s Cloud Console labels change from time to time. Where the new **Google Auth Platform** names differ from the older **APIs & Services** names, both are listed.
 
@@ -13,9 +13,11 @@ Google’s Cloud Console labels change from time to time. Where the new **Google
 | File | Purpose | Keep private? |
 | --- | --- | --- |
 | `credentials.json` | Desktop OAuth client ID + secret. Identifies *this app* to Google. | Yes |
-| `token.json` | Created after you sign in. Lets the app refresh access without asking every time. | Yes |
+| `token-imap.json` | Created after you sign in. Lets the app refresh IMAP access without asking every time. | Yes |
 
 Neither file belongs in git, email, or a shared zip. This project’s `.gitignore` already excludes them.
+
+A leftover `token.json` from the retired Gmail API connection is **not** reused. That file only granted `gmail.modify`. IMAP needs `https://mail.google.com/`, so the app asks you to sign in again and writes `token-imap.json`.
 
 ---
 
@@ -32,15 +34,21 @@ A personal Google account can create a project at no charge. You do not need a p
 
 ---
 
-## 2. Enable the Gmail API
+## 2. Does the Gmail API need to be enabled?
 
-1. Open the API library: [https://console.cloud.google.com/apis/library/gmail.googleapis.com](https://console.cloud.google.com/apis/library/gmail.googleapis.com)  
-   Or: hamburger menu → **APIs & Services** → **Library** → search **Gmail API**.
-2. Click **Gmail API**.
-3. Click **Enable**.
-4. Wait until the page shows that the API is enabled for your project.
+**The app does not call the Gmail REST API.** After Google sign-in it connects to `imap.gmail.com` with IMAP and XOAUTH2. Listing, reading, Trash, and permanent delete all go over IMAP.
 
-Enable only the Gmail API. You do not need Drive, Calendar, or other APIs.
+Google’s IMAP XOAUTH2 documentation requires the OAuth scope `https://mail.google.com/`. It does not say that `gmail.googleapis.com` must be enabled for the IMAP protocol itself.
+
+In Cloud Console, Gmail scopes often do not appear on the **Data Access** page until the Gmail API is enabled for that project. If you cannot add `https://mail.google.com/`:
+
+1. Open [https://console.cloud.google.com/apis/library/gmail.googleapis.com](https://console.cloud.google.com/apis/library/gmail.googleapis.com)
+2. Click **Enable**
+3. Return to **Google Auth Platform → Data Access** and add `https://mail.google.com/`
+
+Enabling the API only unlocks the consent-screen scope. Email Cleanup Tool still uses IMAP, not REST.
+
+The app learns your Gmail address from OpenID Connect (`openid` + email), not from `users.getProfile`.
 
 ---
 
@@ -75,36 +83,42 @@ The consent screen is the Google page that asks “Allow Email Cleanup Tool to a
    - You do **not** need to publish the app or submit it for verification for your own mailbox.
 3. Click **Save and continue** if the wizard asks.
 
-### 3d. Add yourself as a Test user
+The setup wizard itself does **not** include a Test users step. Finish the wizard first, then add yourself as described in section 4.
 
-This step is required in Testing mode.
+### 3d. Scopes
 
-1. Open **Audience** (Google Auth Platform) or **OAuth consent screen → Test users** (older Console).
-2. Click **Add users**.
-3. Type the Gmail address you will clean, for example `you@gmail.com`.
-4. Click **Save**.
+The app requests these scopes at sign-in time. You may also add them under **Data Access** / **Scopes**:
 
-If this address is missing, Google shows **Access blocked: This app’s request is invalid** or **Access blocked: email-cleanup-tool has not completed the Google verification process**. Add the address as a Test user and try again.
-
-### 3e. Scopes (optional on the consent screen)
-
-The app requests scopes at sign-in time. You may also add them under **Data Access** / **Scopes**:
-
-| Scope | When the app uses it |
+| Scope | Why the app asks |
 | --- | --- |
-| `https://www.googleapis.com/auth/gmail.modify` | Default. Lets the app list Spam/Inbox and **Move to Trash**. |
-| `https://mail.google.com/` | Required only for **Permanently Delete**. Google documents this as the scope that can immediately and permanently delete messages, bypassing Trash. `gmail.modify` cannot do that. |
+| `https://mail.google.com/` | Required for Gmail IMAP. Google’s consent text is **“Read, compose, send, and permanently delete all your email from Gmail.”** The app never sends mail. |
+| `openid` | Lets Google return an ID token after sign-in. |
+| `https://www.googleapis.com/auth/userinfo.email` | Lets the app read your Gmail address for XOAUTH2. |
 
-If you stay on **Move to Trash** (the default), the narrower `gmail.modify` scope is enough. If you choose permanent delete, the app asks you to sign in again with `https://mail.google.com/`.
+Because the IMAP scope already allows permanent delete, choosing **Permanently Delete** does not open a second consent screen. The two confirmation dialogs still appear, and **Move to Trash** remains the default.
 
-### 3f. Contact email
+### 3e. Contact email
 
 1. Enter your Gmail address as the developer contact.
 2. Finish the wizard (**Save and continue** / **Back to dashboard**).
 
 ---
 
-## 4. Create a Desktop OAuth client and download `credentials.json`
+## 4. Add yourself as a Test user
+
+This step is required in Testing mode. Do it **after** the consent-screen wizard is finished.
+
+1. Open [https://console.developers.google.com/auth/audience](https://console.developers.google.com/auth/audience)  
+   (Google Auth Platform → **Audience** → **Test users**).
+2. Click **Add users**.
+3. Type the Gmail address you will clean, for example `you@gmail.com`.
+4. Click **Save**.
+
+If this address is missing, Google shows **Access blocked: This app’s request is invalid** or **Access blocked: email-cleanup-tool has not completed the Google verification process**. Add the address as a Test user and try again.
+
+---
+
+## 5. Create a Desktop OAuth client and download `credentials.json`
 
 1. Open Clients:  
    - New Console: **Google Auth Platform → Clients** → [https://console.cloud.google.com/auth/clients](https://console.cloud.google.com/auth/clients)  
@@ -123,7 +137,18 @@ The JSON contains a client id and client secret. It cannot read mail by itself, 
 
 ---
 
-## 5. Install the optional Python packages
+## 6. Turn on IMAP and show the whole folder
+
+1. In Gmail on the web, click the gear → **See all settings**.
+2. Open **Forwarding and POP/IMAP**.
+3. Enable IMAP.
+4. Under **Folder size limits**, choose **Do not limit the number of messages in an IMAP folder**.  
+   If this is left at 1,000 or another cap, a 500,000-message Inbox looks small to every IMAP client, including this app.
+5. Save changes.
+
+---
+
+## 7. Install the optional Python packages
 
 From the unzipped project folder:
 
@@ -133,37 +158,39 @@ pip install -r requirements-oauth.txt
 
 That installs:
 
-- `google-api-python-client`
+- `google-auth`
 - `google-auth-oauthlib`
 - `google-auth-httplib2`
 
-Demo Mode and IMAP do not need these packages.
+Demo Mode and password IMAP do not need these packages.
 
 ---
 
-## 6. Sign in from the desktop app
+## 8. Sign in from the desktop app
 
 1. Start the app: `python -m email_cleanup_tool`
 2. Click **Connect / Account**.
-3. Mode: **Gmail API (OAuth 2.0)**.
+3. Mode: **Gmail (Google sign-in)**.
 4. Click **Browse…** and select your `credentials.json`.
 5. Choose **Spam** or **Inbox**.
 6. Click **Connect**.
 7. A browser window opens on Google’s consent screen.
 8. Pick the Gmail account you added as a Test user.
 9. If Google shows **Google hasn’t verified this app**, click **Continue** (this is expected in Testing mode for your own project).
-10. Review the requested permission and click **Allow**.
+10. Review the requested permission (**Read, compose, send, and permanently delete all your email from Gmail**) and click **Allow**. The app never sends mail.
 11. The browser shows a success page. Return to the desktop app.
 
-The app writes `token.json` next to `credentials.json`. Later launches reuse that token until it expires or you delete it.
+The app writes `token-imap.json` next to `credentials.json`. Later launches reuse that token until it expires or you delete it. Access tokens last about an hour; the app refreshes them and reconnects IMAP if Gmail closes the session.
+
+If you previously used the Gmail API connection, ignore the old `token.json` and complete this sign-in once.
 
 ---
 
-## 7. Common gotchas
+## 9. Common gotchas
 
 ### Access blocked / app not verified
 
-- Confirm the Gmail address is listed under **Test users**.
+- Confirm the Gmail address is listed under **Test users** at [https://console.developers.google.com/auth/audience](https://console.developers.google.com/auth/audience).
 - Confirm you signed into the browser with that same address.
 - Confirm the Cloud project is the one where you created the Desktop client.
 
@@ -172,15 +199,16 @@ The app writes `token.json` next to `credentials.json`. Later launches reuse tha
 - The JSON must be a **Desktop app** client, not a Web client.
 - Download the JSON again if the file was edited or truncated.
 
-### Permanent delete fails after a Trash-only sign-in
+### IMAP folder looks incomplete
 
-Permanent delete needs `https://mail.google.com/`. Choose **Permanently Delete**, confirm, and complete the second consent screen if the app asks.
+- Set Gmail **Folder size limits** to **Do not limit the number of messages in an IMAP folder**.
+- Confirm IMAP is enabled.
 
 ### Tokens expire after 7 days
 
 While the consent screen stays in **Testing**, Google expires refresh tokens after about **7 days**. When that happens:
 
-1. Delete `token.json`.
+1. Delete `token-imap.json`.
 2. Connect again and approve the consent screen.
 
 That weekly re-login is normal for a personal Testing project. You do not need to publish the app to keep using it yourself.
@@ -193,12 +221,12 @@ That weekly re-login is normal for a personal Testing project. You do not need t
 
 ### Workspace / school accounts
 
-An administrator may block Gmail API access or restricted scopes. Use a personal Gmail account, or ask the admin to allow the Desktop client.
+An administrator may block IMAP or restricted scopes. Use a personal Gmail account, or ask the admin to allow the Desktop client and IMAP.
 
 ---
 
-## 8. Revoke access later
+## 10. Revoke access later
 
 1. Open [https://myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 2. Remove **Email Cleanup Tool**.
-3. Delete local `token.json` and `credentials.json` if you no longer need them.
+3. Delete local `token-imap.json`, leftover `token.json`, and `credentials.json` if you no longer need them.

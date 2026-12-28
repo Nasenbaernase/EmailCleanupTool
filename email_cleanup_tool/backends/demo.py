@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from ..headers import parse_from_header, snippet_from_text
 from ..models import (
@@ -166,6 +166,8 @@ class DemoBackend(SpamBackend):
         progress: Optional[ProgressCallback] = None,
         cancelled: Optional[CancelCallback] = None,
         newer_than_uid: Optional[str] = None,
+        skip_ids: Optional[set[str]] = None,
+        on_messages: Optional[Callable[[Sequence[SpamMessage]], None]] = None,
     ) -> PageResult:
         self._require()
         items = self._sorted(folder)
@@ -180,31 +182,37 @@ class DemoBackend(SpamBackend):
         page = items[offset : offset + page_size]
         loaded = 0
         delivered: list[SpamMessage] = []
+        cached = skip_ids or set()
         for message in page:
             if cancelled and cancelled():
                 break
-            delivered.append(
-                SpamMessage(
-                    msg_id=message.msg_id,
-                    sender_email=message.sender_email,
-                    display_name=message.display_name,
-                    subject=message.subject,
-                    date=message.date,
-                    date_raw=message.date_raw,
-                    from_raw=message.from_raw,
-                    snippet="",
-                    body="",
-                    body_loaded=False,
-                    size_bytes=message.size_bytes,
-                )
+            if message.msg_id in cached:
+                loaded += 1
+                continue
+            item = SpamMessage(
+                msg_id=message.msg_id,
+                sender_email=message.sender_email,
+                display_name=message.display_name,
+                subject=message.subject,
+                date=message.date,
+                date_raw=message.date_raw,
+                from_raw=message.from_raw,
+                snippet="",
+                body="",
+                body_loaded=False,
+                size_bytes=message.size_bytes,
             )
+            delivered.append(item)
             loaded += 1
+            if on_messages:
+                on_messages([item])
             if progress:
                 progress(f"Loaded {offset + loaded} / {len(items)}...", offset + loaded, len(items))
-        next_offset = offset + len(delivered)
+        consumed = loaded if (cancelled and cancelled()) else len(page)
+        next_offset = offset + consumed
         complete = next_offset >= len(items) or bool(newer_than_uid)
         newest = items[0].msg_id if items else (cursor.newest_uid if cursor else None)
-        oldest = delivered[-1].msg_id if delivered else (cursor.oldest_uid if cursor else None)
+        oldest = page[consumed - 1].msg_id if consumed else (cursor.oldest_uid if cursor else None)
         return PageResult(
             messages=delivered,
             cursor=PageCursor(

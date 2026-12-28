@@ -30,7 +30,7 @@ CancelFn = Callable[[], bool]
 class SpamCleanerController:
     """Coordinates backends, the SQLite cache, filtering, and deletion.
 
-    The GUI never talks to IMAP or the Gmail API directly. It asks the
+    The GUI never talks to IMAP directly. It asks the
     controller to connect, page headers into the cache, and delete either
     the indexed IDs or every server-side match for a sender.
     """
@@ -133,6 +133,7 @@ class SpamCleanerController:
         refresh_new: bool = False,
         progress: Optional[ProgressFn] = None,
         cancelled: Optional[CancelFn] = None,
+        on_saved: Optional[Callable[[], None]] = None,
     ) -> int:
         backend = self._require_backend()
         state = self.cache.get_sync_state(self.account_key, self.folder.value)
@@ -145,6 +146,43 @@ class SpamCleanerController:
             cursor = state.cursor
             if cursor.complete:
                 return 0
+        known = self.cache.known_ids(self.account_key, self.folder.value)
+        saved_ids: set[str] = set()
+
+        def _persist(messages) -> None:
+            fresh = [item for item in messages if item.msg_id not in saved_ids]
+            if not fresh:
+                return
+            self.cache.upsert_messages(self.account_key, self.folder.value, fresh)
+            saved_ids.update(item.msg_id for item in fresh)
+            # Keep the folder incomplete until the page window is fully processed.
+            partial = PageCursor(
+                token=cursor.token if cursor else None,
+                oldest_uid=cursor.oldest_uid if cursor else None,
+                newest_uid=cursor.newest_uid if cursor else None,
+                offset=cursor.offset if cursor else 0,
+                complete=False,
+            )
+            if not refresh_new:
+                digit_ids = [item.msg_id for item in fresh if str(item.msg_id).isdigit()]
+                if digit_ids:
+                    oldest_fresh = str(min(int(item) for item in digit_ids))
+                    if partial.oldest_uid and str(partial.oldest_uid).isdigit():
+                        partial.oldest_uid = str(min(int(partial.oldest_uid), int(oldest_fresh)))
+                    else:
+                        partial.oldest_uid = oldest_fresh
+                if fresh and not partial.newest_uid:
+                    partial.newest_uid = fresh[0].msg_id
+            self.cache.save_sync_state(
+                self.account_key,
+                self.folder.value,
+                partial,
+                estimated_total=state.estimated_total,
+                complete=False,
+            )
+            if on_saved:
+                on_saved()
+
         result = backend.fetch_page(
             self.folder,
             self.page_size,
@@ -152,8 +190,13 @@ class SpamCleanerController:
             progress=progress,
             cancelled=cancelled,
             newer_than_uid=newer_than,
+            skip_ids=known,
+            on_messages=_persist,
         )
-        self.cache.upsert_messages(self.account_key, self.folder.value, result.messages)
+        leftover = [item for item in result.messages if item.msg_id not in saved_ids]
+        if leftover:
+            self.cache.upsert_messages(self.account_key, self.folder.value, leftover)
+            saved_ids.update(item.msg_id for item in leftover)
         merged = result.cursor
         if refresh_new:
             # Keep the older-mail cursor so Load More / Pre-load can resume.
@@ -181,13 +224,16 @@ class SpamCleanerController:
             estimated_total=result.estimated_total,
             complete=merged.complete,
         )
-        return len(result.messages)
+        if on_saved and saved_ids:
+            on_saved()
+        return len(saved_ids) if saved_ids else len(result.messages)
 
     def preload_until_complete(
         self,
         progress: Optional[ProgressFn] = None,
         cancelled: Optional[CancelFn] = None,
         max_pages: Optional[int] = None,
+        on_saved: Optional[Callable[[], None]] = None,
     ) -> int:
         total_loaded = 0
         pages = 0
@@ -197,10 +243,30 @@ class SpamCleanerController:
             state = self.sync_state()
             if state and state.complete:
                 break
-            loaded = self.load_page(resume=True, progress=progress, cancelled=cancelled)
+            before = (
+                state.cursor.oldest_uid if state else None,
+                state.cursor.offset if state else 0,
+                state.cursor.token if state else None,
+                bool(state and state.complete),
+                self.indexed_count(),
+            )
+            loaded = self.load_page(
+                resume=True,
+                progress=progress,
+                cancelled=cancelled,
+                on_saved=on_saved,
+            )
             total_loaded += loaded
             pages += 1
-            if loaded == 0:
+            after_state = self.sync_state()
+            after = (
+                after_state.cursor.oldest_uid if after_state else None,
+                after_state.cursor.offset if after_state else 0,
+                after_state.cursor.token if after_state else None,
+                bool(after_state and after_state.complete),
+                self.indexed_count(),
+            )
+            if loaded == 0 and after == before:
                 break
             if max_pages is not None and pages >= max_pages:
                 break

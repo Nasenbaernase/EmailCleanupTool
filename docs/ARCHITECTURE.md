@@ -1,8 +1,10 @@
 # Architecture
 
-Email Cleanup Tool is a local Tkinter desktop app. All mailbox access goes through a small backend interface so Demo, IMAP, and Gmail API share one GUI and one controller.
+Email Cleanup Tool is a local Tkinter desktop app. All mailbox access goes through a small backend interface so Demo, generic IMAP, and Gmail Google sign-in share one GUI and one controller.
 
 ![Email Cleanup Tool architecture diagram](email-cleanup-tool-architecture.png)
+
+The diagram above still labels the third backend **Gmail API**. That drawing was not updated. The current Gmail path is IMAP to `imap.gmail.com` with Google OAuth 2.0 (SASL XOAUTH2), not the Gmail REST API.
 
 ## Module layout
 
@@ -16,12 +18,13 @@ Email Cleanup Tool is a local Tkinter desktop app. All mailbox access goes throu
 | `email_cleanup_tool/cache.py` | SQLite header cache + resume cursors |
 | `email_cleanup_tool/headers.py` | MIME decode, address normalize, MB/KB format |
 | `email_cleanup_tool/grouping.py` | Sender aggregation, filter, sort |
-| `email_cleanup_tool/queries.py` | Gmail `q=` / IMAP `FROM` / batch chunking |
+| `email_cleanup_tool/queries.py` | IMAP `FROM` search / batch chunking |
+| `email_cleanup_tool/oauth.py` | Desktop OAuth, token refresh, XOAUTH2 helpers |
 | `email_cleanup_tool/backends/base.py` | `SpamBackend` abstract interface |
 | `email_cleanup_tool/backends/demo.py` | Offline mock mailbox |
 | `email_cleanup_tool/backends/imap.py` | Generic IMAP backend for any host |
 | `email_cleanup_tool/backends/imap_gmail.py` | Backwards-compatible `ImapGmailBackend` alias |
-| `email_cleanup_tool/backends/gmail_api.py` | Optional OAuth Gmail API backend |
+| `email_cleanup_tool/backends/gmail_imap.py` | Gmail IMAP + Google sign-in (XOAUTH2) |
 | `packaging/email_cleanup_tool.spec` | PyInstaller windowed Windows `.exe` |
 | `scripts/build_windows_exe.bat` | One-step Windows build script |
 
@@ -35,9 +38,11 @@ Email Cleanup Tool is a local Tkinter desktop app. All mailbox access goes throu
 - `search_sender_ids` — server-side sender search
 - `delete_ids` — Trash or permanent delete
 
-The GUI never imports `imaplib` or the Google client. Missing OAuth packages raise `MissingOAuthDependencies` with install instructions; Demo and IMAP keep working.
+The GUI never imports `imaplib` or the Google client. Missing OAuth packages raise `MissingOAuthDependencies` with install instructions; Demo and password IMAP keep working.
 
 `ImapBackend` accepts host, port, SSL/TLS or STARTTLS, username, and password. `account_key()` is `imap:<host>:<username>` so caches from different servers never collide. Folders are discovered from RFC 6154 SPECIAL-USE flags, then common provider names, with optional manual Spam/Trash overrides.
+
+`GmailImapOAuthBackend` subclasses `ImapBackend`. It signs in with a Desktop OAuth client, stores `token-imap.json` (never the old `token.json`), refreshes the access token, and authenticates with `AUTHENTICATE XOAUTH2`. The Gmail address comes from OpenID Connect, not the Gmail REST API. Cache keys stay `imap:imap.gmail.com:<email>`, so leftover `gmail-api:` rows from the retired REST mode are ignored and cannot be deleted as IMAP UIDs.
 
 ## Large-mailbox design
 
@@ -46,11 +51,11 @@ A 500,000-message Inbox is never downloaded in one shot.
 The default folder is **Inbox**. Spam remains selectable in the toolbar dropdown and with CLI `--folder SPAM`.
 
 1. **Header count** defaults to 1000. The toolbar Headers box + OK stores any positive integer; OK does not download. Refresh then loads up to that many headers.
-2. **Gmail API** lists IDs with `labelIds=["SPAM"]` or `["INBOX"]` and `pageToken`, then fetches metadata (`From`, `Subject`, `Date`, `sizeEstimate`) in batches. `messages.list` accepts at most 500 IDs per call, so a header count above 500 is collected across several list pages.
-3. **IMAP** searches UIDs, walks newest-to-oldest, and `UID FETCH`es `RFC822.SIZE` plus `HEADER.FIELDS (FROM SUBJECT DATE)` in chunks.
-4. **Load More** resumes from the saved cursor. **Stop / Cancel** sets a threading event; the current page is still written to SQLite.
+2. **IMAP / Gmail Google sign-in** selects the folder, then loads the newest page with a sequence `FETCH` of the last N messages so a 500,000-message mailbox does not need `UID SEARCH ALL` for the first page. Later pages use a UID window older than the saved oldest UID. Headers are fetched in chunks of 400 with `RFC822.SIZE` and `BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]`. Consecutive UIDs are collapsed into ranges.
+3. **Dropped connections** reconnect and retry the current command. Gmail IMAP OAuth sessions last about as long as the access token (usually an hour); the backend refreshes the token and signs in again.
+4. **Load More** resumes from the saved cursor. **Stop / Cancel** sets a threading event. Headers are written to SQLite as each chunk arrives, and resume skips UIDs already cached without skipping unfetched messages or marking the folder complete early.
 5. **Bodies** stay on the server until a message is selected in the reading pane.
-6. **Sender wipe across the whole folder** uses Gmail `q="from:<email>"` scoped to the active label, or IMAP `UID SEARCH FROM "<email>"`, then deletes in chunks (Gmail 1,000 IDs; IMAP 100 UIDs).
+6. **Sender wipe across the whole folder** uses IMAP `UID SEARCH FROM "<email>"`, then deletes in chunks of 100 UIDs. **Move to Trash** is the default. Permanent delete on Gmail IMAP uses the already-granted full-mail scope and still requires both confirmation dialogs.
 
 Sender totals and the status bar show **megabytes**. Individual messages show KB or MB. SQLite keeps exact `size_bytes` so sorting and sums stay accurate.
 
@@ -79,7 +84,7 @@ On connect, the GUI paints cached distinct senders immediately, then the user ca
 ## Safety guards
 
 - Password fields are masked. Passwords and tokens are never logged.
-- `credentials.json`, `token.json`, and `*.sqlite` are gitignored.
+- `credentials.json`, `token.json`, `token-imap.json`, and `*.sqlite` are gitignored.
 - Deletion always asks for confirmation with sender list, exact count, total MB, and Trash vs permanent.
 - Permanent delete is labeled irreversible.
 - Demo Mode lets the user rehearse the flow with no mailbox access.

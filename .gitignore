@@ -3,8 +3,10 @@
 .env.*
 credentials.json
 token.json
+token-imap.json
 **/credentials.json
 **/token.json
+**/token-imap.json
 client_secret*.json
 
 # Local SQLite header cache (never commit or zip)

@@ -40,7 +40,16 @@ def default_cache_path() -> Path:
 
 
 def default_token_path(credentials_path: Optional[str] = None) -> Path:
+    """Legacy Gmail API token path. IMAP Google sign-in does not write this file."""
     if credentials_path:
         cred = Path(credentials_path).expanduser().resolve()
         return cred.with_name("token.json")
     return user_data_dir() / "token.json"
+
+
+def default_imap_token_path(credentials_path: Optional[str] = None) -> Path:
+    """Gmail IMAP XOAUTH2 token (https://mail.google.com/). Never shares token.json."""
+    if credentials_path:
+        cred = Path(credentials_path).expanduser().resolve()
+        return cred.with_name("token-imap.json")
+    return user_data_dir() / "token-imap.json"

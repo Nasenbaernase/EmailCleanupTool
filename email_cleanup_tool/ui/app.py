@@ -10,7 +10,7 @@ from typing import Optional
 
 from ..backends.base import MissingOAuthDependencies, oauth_packages_available
 from ..backends.demo import DemoBackend
-from ..backends.gmail_api import GmailApiBackend
+from ..backends.gmail_imap import GmailImapOAuthBackend
 from ..backends.imap import ImapBackend
 from ..controller import SpamCleanerController
 from ..headers import format_display_date, format_message_size, format_size_mb
@@ -373,12 +373,12 @@ class SpamCleanerApp:
             else:
                 if not oauth_packages_available():
                     raise MissingOAuthDependencies(
-                        "Gmail API (OAuth 2.0) needs optional packages.\n\n"
+                        "Gmail (Google sign-in) needs optional packages.\n\n"
                         "Demo Mode and IMAP still work.\n\n"
                         "Install with:\n    pip install -r requirements-oauth.txt\n\n"
                         "Then follow docs/GMAIL_OAUTH_SETUP.md."
                     )
-                backend = GmailApiBackend(credentials_path=payload["credentials"])
+                backend = GmailImapOAuthBackend(credentials_path=payload["credentials"])
             self.controller.connect(backend)
             # Instant cached view is marshaled after connect; then fetch a first page
             # only when this folder has no indexed headers yet.
@@ -387,6 +387,7 @@ class SpamCleanerApp:
                     resume=False,
                     progress=self._progress,
                     cancelled=self._cancel.is_set,
+                    on_saved=lambda: self._ui_queue.put(("refresh", None)),
                 )
             self._ui_queue.put(("refresh", None))
 
@@ -438,17 +439,26 @@ class SpamCleanerApp:
             # First load uses the configured header count. Later Refresh calls
             # still fetch a page of that size: new mail if the index is complete,
             # otherwise the next older window.
+            saved = lambda: self._ui_queue.put(("refresh", None))
             if self.controller.indexed_count() == 0:
-                self.controller.load_page(resume=False, progress=self._progress, cancelled=self._cancel.is_set)
+                self.controller.load_page(
+                    resume=False, progress=self._progress, cancelled=self._cancel.is_set, on_saved=saved
+                )
             else:
                 state = self.controller.sync_state()
                 if state and state.complete:
                     self.controller.load_page(
-                        refresh_new=True, progress=self._progress, cancelled=self._cancel.is_set
+                        refresh_new=True,
+                        progress=self._progress,
+                        cancelled=self._cancel.is_set,
+                        on_saved=saved,
                     )
                 else:
                     self.controller.load_page(
-                        resume=True, progress=self._progress, cancelled=self._cancel.is_set
+                        resume=True,
+                        progress=self._progress,
+                        cancelled=self._cancel.is_set,
+                        on_saved=saved,
                     )
 
         self._run_background(work, "Refreshed")
@@ -459,7 +469,12 @@ class SpamCleanerApp:
             return
 
         def work() -> None:
-            self.controller.load_page(resume=True, progress=self._progress, cancelled=self._cancel.is_set)
+            self.controller.load_page(
+                resume=True,
+                progress=self._progress,
+                cancelled=self._cancel.is_set,
+                on_saved=lambda: self._ui_queue.put(("refresh", None)),
+            )
 
         self._run_background(work, "Page loaded")
 
@@ -470,7 +485,9 @@ class SpamCleanerApp:
 
         def work() -> None:
             self.controller.preload_until_complete(
-                progress=self._progress, cancelled=self._cancel.is_set
+                progress=self._progress,
+                cancelled=self._cancel.is_set,
+                on_saved=lambda: self._ui_queue.put(("refresh", None)),
             )
 
         self._run_background(work, "Pre-load finished")
@@ -661,8 +678,6 @@ class SpamCleanerApp:
             done.wait()
             if not confirmed["ok"] or not ids:
                 return
-            if mode is DeleteMode.PERMANENT and isinstance(self.controller.backend, GmailApiBackend):
-                self.controller.backend.ensure_permanent_scope()
             result = self.controller.delete_messages(
                 ids, mode, progress=self._progress, cancelled=self._cancel.is_set
             )

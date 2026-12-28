@@ -37,7 +37,7 @@ echo Upgrading pip ...
 python -m pip install --upgrade pip
 if errorlevel 1 exit /b 1
 
-echo Installing app requirements, optional Gmail API OAuth packages, and PyInstaller ...
+echo Installing app requirements, optional Google sign-in packages, and PyInstaller ...
 python -m pip install -r requirements.txt
 python -m pip install -r requirements-oauth.txt
 python -m pip install pyinstaller
@@ -60,7 +60,7 @@ echo Standalone executable:
 echo     %CD%\dist\EmailCleanupTool.exe
 echo.
 echo Double-click dist\EmailCleanupTool.exe to start the app.
-echo Keep credentials.json next to the exe, or Browse to it in Gmail API mode.
+echo Keep credentials.json next to the exe, or Browse to it in Gmail Google sign-in mode.
 echo.
 pause
 endlocal

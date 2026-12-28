@@ -34,10 +34,15 @@ def test_imap_fetches_headers_rfc822_size_and_groups_mixed_case():
     }
     assert all(m.size_bytes > 0 for m in page.messages)
     assert all(m.body == "" for m in page.messages)
-    # Header fetch must request RFC822.SIZE in the same UID FETCH.
-    fetch_cmds = [cmd for cmd in fake.commands if cmd[0] == "UID" and cmd[1] == "FETCH"]
+    # Header fetch must request RFC822.SIZE and BODY.PEEK so mail is not marked read.
+    fetch_cmds = [
+        cmd
+        for cmd in fake.commands
+        if cmd[0] == "FETCH" or (cmd[0] == "UID" and cmd[1] == "FETCH")
+    ]
     assert fetch_cmds
     assert "RFC822.SIZE" in str(fetch_cmds[0])
+    assert "BODY.PEEK" in str(fetch_cmds[0])
     backend.disconnect()
 
 

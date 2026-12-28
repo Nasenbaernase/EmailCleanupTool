@@ -1,9 +1,9 @@
-"""Offline fakes for IMAP and the Gmail API. No network or OAuth required."""
+"""Offline fakes for IMAP. No network or OAuth required."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass
@@ -34,18 +34,44 @@ class FakeIMAP:
         self.fail_login = False
         self.supports_move = supports_move
         self.starttls_called = False
+        self.fail_authenticate = False
+        self.drop_after_commands: Optional[int] = None
+        self._command_count = 0
+        self.authenticated_as = ""
         self.list_lines = list_lines or [
             b'(\\HasNoChildren \\Inbox) "/" "INBOX"',
             b'(\\HasNoChildren \\Spam) "/" "[Gmail]/Spam"',
             b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
         ]
 
+    def _maybe_drop(self) -> None:
+        self._command_count += 1
+        if self.drop_after_commands is not None and self._command_count > self.drop_after_commands:
+            self.drop_after_commands = None
+            self.logged_in = False
+            raise OSError("socket error: connection reset")
+
     def login(self, user, password):
+        self._maybe_drop()
         self.commands.append(("LOGIN", user, "***"))
         if self.fail_login:
             raise Exception("AUTHENTICATIONFAILED")
         self.logged_in = True
         return "OK", [b"Logged in"]
+
+    def authenticate(self, mechanism, authobject):
+        self._maybe_drop()
+        payload = authobject(None)
+        self.commands.append(("AUTHENTICATE", mechanism, payload))
+        if self.fail_authenticate or mechanism != "XOAUTH2":
+            authobject(b"error")
+            raise Exception("AUTHENTICATE failed")
+        text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else str(payload)
+        if "auth=Bearer " not in text or not text.startswith("user="):
+            raise Exception("AUTHENTICATE failed")
+        self.authenticated_as = text.split("\x01", 1)[0][5:]
+        self.logged_in = True
+        return "OK", [b"Success"]
 
     def logout(self):
         self.commands.append(("LOGOUT",))
@@ -75,13 +101,36 @@ class FakeIMAP:
         return self.list(*args, **kwargs)
 
     def select(self, mailbox):
+        self._maybe_drop()
         name = mailbox.strip('"')
         self.selected = name
         self.commands.append(("SELECT", name))
         count = len(self._in_selected())
         return "OK", [str(count).encode("ascii")]
 
+    def fetch(self, message_set, spec):
+        """Sequence-number FETCH. Sequence 1 is the oldest message in the folder."""
+        self._maybe_drop()
+        self.commands.append(("FETCH", message_set, spec))
+        ordered = sorted(self._in_selected(), key=lambda m: m.uid)
+        wanted: set[int] = set()
+        for part in str(message_set).split(","):
+            part = part.strip()
+            if ":" in part:
+                start_s, end_s = part.split(":", 1)
+                start = 1 if start_s == "*" else int(start_s)
+                end = len(ordered) if end_s == "*" else int(end_s)
+                for seq in range(start, end + 1):
+                    if 1 <= seq <= len(ordered):
+                        wanted.add(ordered[seq - 1].uid)
+            elif part.isdigit():
+                seq = int(part)
+                if 1 <= seq <= len(ordered):
+                    wanted.add(ordered[seq - 1].uid)
+        return self._fetch((",".join(str(uid) for uid in sorted(wanted)), spec))
+
     def uid(self, command, *args):
+        self._maybe_drop()
         command = command.upper()
         self.commands.append(("UID", command, args))
         if command == "SEARCH":
@@ -141,6 +190,12 @@ class FakeIMAP:
             part = part.strip()
             if part.isdigit():
                 result.append(int(part))
+            elif ":" in part:
+                start_s, end_s = part.split(":", 1)
+                start = int(start_s)
+                end = int(end_s)
+                lo, hi = (start, end) if start <= end else (end, start)
+                result.extend(range(lo, hi + 1))
         return result
 
     def _fetch(self, args):
@@ -214,171 +269,3 @@ class FakeIMAP:
         self._store((args[0], "+FLAGS", r"(\Deleted)"))
         self.expunge()
         return "OK", [b"MOVE"]
-
-
-class _Call:
-    def __init__(self, fn, **kwargs):
-        self.fn = fn
-        self.kwargs = kwargs
-
-    def execute(self):
-        return self.fn(**self.kwargs)
-
-
-class FakeGmailService:
-    """Records list/get/batchModify/batchDelete calls for offline assertions."""
-
-    def __init__(self, messages: list[dict], page_size_cap: int = 500) -> None:
-        # Keep the Gmail resource method name ``messages()``; store payloads separately.
-        self._store = {m["id"]: dict(m) for m in messages}
-        self.order = [m["id"] for m in messages]
-        self.page_size_cap = page_size_cap
-        self.list_calls: list[dict] = []
-        self.get_calls: list[dict] = []
-        self.modify_calls: list[dict] = []
-        self.delete_calls: list[dict] = []
-        self.profile = {"emailAddress": "user@gmail.com"}
-
-    def users(self):
-        return self
-
-    def getProfile(self, userId="me"):
-        return _Call(lambda **kwargs: self.profile)
-
-    def messages(self):
-        return self
-
-    def list(self, **kwargs):
-        self.list_calls.append(dict(kwargs))
-        return _Call(self._list, **kwargs)
-
-    def get(self, **kwargs):
-        self.get_calls.append(dict(kwargs))
-        return _Call(self._get, **kwargs)
-
-    def batchModify(self, **kwargs):
-        self.modify_calls.append(dict(kwargs))
-        return _Call(self._batch_modify, **kwargs)
-
-    def batchDelete(self, **kwargs):
-        self.delete_calls.append(dict(kwargs))
-        return _Call(self._batch_delete, **kwargs)
-
-    def new_batch_http_request(self, callback=None):
-        return FakeBatch()
-
-    def _visible(self, label: str) -> list[str]:
-        ids = []
-        for msg_id in self.order:
-            payload = self._store.get(msg_id)
-            if not payload:
-                continue
-            labels = set(payload.get("labelIds") or [])
-            if "TRASH" in labels:
-                continue
-            if label in labels:
-                ids.append(msg_id)
-        return ids
-
-    def _list(self, **kwargs):
-        labels = kwargs.get("labelIds") or ["SPAM"]
-        label = labels[0]
-        ids = self._visible(label)
-        query = kwargs.get("q") or ""
-        if query.startswith("from:"):
-            needle = query[5:].lower()
-            filtered = []
-            for msg_id in ids:
-                from_header = self._header(self._store[msg_id], "From").lower()
-                if needle in from_header:
-                    filtered.append(msg_id)
-            ids = filtered
-        token = kwargs.get("pageToken")
-        start = int(token) if token and str(token).isdigit() else 0
-        size = min(int(kwargs.get("maxResults") or 100), self.page_size_cap)
-        page = ids[start : start + size]
-        next_token = str(start + size) if start + size < len(ids) else None
-        return {
-            "messages": [{"id": msg_id} for msg_id in page],
-            "nextPageToken": next_token,
-            "resultSizeEstimate": len(ids),
-        }
-
-    def _header(self, payload: dict, name: str) -> str:
-        for item in (payload.get("payload") or {}).get("headers") or []:
-            if item.get("name") == name:
-                return item.get("value") or ""
-        return ""
-
-    def _get(self, **kwargs):
-        msg_id = kwargs["id"]
-        payload = self._store[msg_id]
-        if kwargs.get("format") == "full":
-            return payload
-        # metadata format still includes sizeEstimate
-        return {
-            "id": msg_id,
-            "sizeEstimate": payload.get("sizeEstimate", 0),
-            "snippet": payload.get("snippet", ""),
-            "payload": payload.get("payload"),
-            "labelIds": payload.get("labelIds"),
-        }
-
-    def _batch_modify(self, **kwargs):
-        body = kwargs.get("body") or {}
-        for msg_id in body.get("ids") or []:
-            payload = self._store.get(msg_id)
-            if not payload:
-                continue
-            labels = set(payload.get("labelIds") or [])
-            labels.update(body.get("addLabelIds") or [])
-            labels.difference_update(body.get("removeLabelIds") or [])
-            payload["labelIds"] = list(labels)
-        return {}
-
-    def _batch_delete(self, **kwargs):
-        body = kwargs.get("body") or {}
-        for msg_id in body.get("ids") or []:
-            self._store.pop(msg_id, None)
-            if msg_id in self.order:
-                self.order.remove(msg_id)
-        return {}
-
-
-class FakeBatch:
-    def __init__(self) -> None:
-        self._items: list[tuple[Any, Any]] = []
-
-    def add(self, request, callback=None):
-        self._items.append((request, callback))
-
-    def execute(self):
-        for request, callback in self._items:
-            try:
-                response = request.execute()
-                if callback:
-                    callback("id", response, None)
-            except Exception as exc:
-                if callback:
-                    callback("id", None, exc)
-
-
-def gmail_message(msg_id, from_header, subject, date, size, label="SPAM", body="Hello"):
-    import base64
-
-    encoded = base64.urlsafe_b64encode(body.encode("utf-8")).decode("ascii")
-    return {
-        "id": msg_id,
-        "sizeEstimate": size,
-        "snippet": body[:40],
-        "labelIds": [label],
-        "payload": {
-            "mimeType": "text/plain",
-            "headers": [
-                {"name": "From", "value": from_header},
-                {"name": "Subject", "value": subject},
-                {"name": "Date", "value": date},
-            ],
-            "body": {"data": encoded},
-        },
-    }

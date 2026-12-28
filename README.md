@@ -9,8 +9,8 @@ Three connection modes share the same window:
 | Mode | What you need | Third-party packages |
 | --- | --- | --- |
 | **Demo Mode** | Nothing. Try every feature offline. | None |
+| **Gmail (Google sign-in)** | Desktop `credentials.json` from Google Cloud. Recommended for Gmail, including very large mailboxes. | `requirements-oauth.txt` |
 | **IMAP (Any Email Host)** | IMAP host, username, and password / App Password | None |
-| **Gmail API (OAuth 2.0)** | Desktop `credentials.json` from Google Cloud | `requirements-oauth.txt` |
 
 Default folder is **Inbox**. You can switch to **Spam** in the folder dropdown, or pass `--folder SPAM` to the pre-loader.
 
@@ -91,11 +91,12 @@ Keyboard shortcuts: **F5** refresh, **Delete** bulk-delete, **Ctrl+F** focus the
 The app never downloads an entire 500,000-message Inbox at once.
 
 - Type a header count in **Headers** (default **1000**) and click **OK** or press Enter. The app validates that the value is a positive integer, stores it, and updates the status bar. **OK does not start a download.**
-- Click **Refresh** to load up to that many headers. Gmail API requests stay capped at 500 IDs per `messages.list` call, so a count of 1000 or 2500 is filled across multiple pages.
-- **Load More** continues from the saved cursor (Gmail `pageToken` or IMAP UID window, newest first).
-- **Stop / Cancel** pauses loading; progress is kept in a local SQLite cache.
+- Click **Refresh** to load up to that many headers. The default is **1000**.
+- **Load More** continues from the saved cursor (IMAP UID window, newest first).
+- **Stop / Cancel** pauses loading; headers already fetched stay in the local SQLite cache.
 - **Pre-load Index** keeps paging in the background until the folder is fully indexed.
 - When you connect again, cached senders appear immediately, then you can continue indexing.
+- Gmail IMAP downloads headers and sizes only (`BODY.PEEK`), so messages are not marked read and bandwidth stays well below Gmail’s roughly 2,500 MB/day IMAP download limit for header indexing.
 
 To wipe a spammer you spotted in the newest page, choose **Find and delete ALL emails from the selected sender(s)** in the confirmation dialog. The app searches the server (`from:` / IMAP `FROM`) and deletes in batches, without downloading every header in the folder.
 
@@ -133,9 +134,9 @@ Move to Trash uses `UID MOVE` when the server advertises it, otherwise `COPY` + 
 
 ---
 
-## Gmail API (OAuth 2.0) — first-class path
+## Gmail (Google sign-in) — recommended Gmail path
 
-OAuth is the official Google sign-in path. Follow the click-by-click guide:
+This is the Outlook / Thunderbird style connection: IMAP to `imap.gmail.com` with Google OAuth 2.0 (SASL XOAUTH2). Follow the click-by-click guide:
 
 **[docs/GMAIL_OAUTH_SETUP.md](docs/GMAIL_OAUTH_SETUP.md)**
 
@@ -147,17 +148,15 @@ Short version:
 pip install -r requirements-oauth.txt
 ```
 
-2. Create a Google Cloud project, enable the Gmail API, configure the OAuth consent screen (**External**, **Testing**), add your Gmail address as a **Test user**, and create a **Desktop app** OAuth client.
+2. Create a Google Cloud project, configure the OAuth consent screen (**External**, **Testing**), create a **Desktop app** OAuth client, then add yourself as a Test user at [Google Auth Platform → Audience](https://console.developers.google.com/auth/audience).
 3. Download the JSON and keep it as `credentials.json` (do not commit it).
-4. In the app choose **Gmail API (OAuth 2.0)**, click **Browse…**, select `credentials.json`, then **Connect**.
-5. Sign in on the Google consent page in your browser. The app stores `token.json` next to the credentials file (also gitignored).
+4. In Gmail settings, turn IMAP on and set **Folder size limits** to **Do not limit the number of messages in an IMAP folder** so a 500,000-message Inbox is fully visible.
+5. In the app choose **Gmail (Google sign-in)**, click **Browse…**, select `credentials.json`, then **Connect**.
+6. Sign in on the Google consent page. Google asks to **Read, compose, send, and permanently delete all your email from Gmail**. This app never sends mail. The app stores `token-imap.json` next to the credentials file (gitignored). A leftover `token.json` from the old Gmail API mode is not reused; sign in again if asked.
 
-If the Google packages are missing, Demo Mode and IMAP still work. The OAuth mode shows install instructions instead of crashing.
+If the Google packages are missing, Demo Mode and IMAP still work. Google sign-in shows install instructions instead of crashing.
 
-Scopes:
-
-- `https://www.googleapis.com/auth/gmail.modify` — list mail and **Move to Trash**.
-- `https://mail.google.com/` — required for **permanent** delete that bypasses Trash.
+The IMAP protocol itself does not call the Gmail REST API. If Cloud Console does not list the `https://mail.google.com/` scope, enable the Gmail API in that project so the scope can be added, then continue with IMAP.
 
 ---
 
@@ -174,8 +173,8 @@ python -m email_cleanup_tool --preload --backend demo --folder SPAM
 set IMAP_PASSWORD=your-password
 python -m email_cleanup_tool --preload --backend imap --folder INBOX --email you@example.com --host imap.example.com --port 993 --security ssl
 
-# Gmail API
-python -m email_cleanup_tool --preload --backend gmail-api --folder INBOX --credentials credentials.json
+# Gmail Google sign-in (IMAP + XOAUTH2)
+python -m email_cleanup_tool --preload --backend gmail --folder INBOX --credentials credentials.json
 ```
 
 Ctrl+C checkpoints the resume cursor. The next run continues from the last saved page.
@@ -197,7 +196,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Tests are offline: Demo data, mocked IMAP, and a mocked Gmail API client. The live browser OAuth handshake is not required.
+Tests are offline: Demo data, mocked IMAP, and mocked Google sign-in. The live browser OAuth handshake is not required.
 
 ---
 
@@ -205,7 +204,7 @@ Tests are offline: Demo data, mocked IMAP, and a mocked Gmail API client. The li
 
 ```
 email_cleanup_tool/     Application package
-  backends/             Demo, IMAP, Gmail API
+  backends/             Demo, IMAP, Gmail Google sign-in
   ui/                   Tkinter mail-client window
   cache.py              SQLite header cache
   controller.py         Paging, grouping, deletion
