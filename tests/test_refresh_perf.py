@@ -124,17 +124,24 @@ def test_search_trace_is_debounced(cache_path):
         calls.append(1)
         original()
 
-    app.refresh_views = spy  # type: ignore[method-assign]
+    started: list[int] = []
+    original_start = app._start_background_view_refresh
+
+    def start_spy() -> None:
+        started.append(1)
+        original_start()
+
+    app._start_background_view_refresh = start_spy  # type: ignore[method-assign]
     app.search_var.set("s")
     app.search_var.set("se")
     app.search_var.set("sender")
-    assert calls == []
+    assert started == []
     root.update()
     deadline = time.time() + 1.0
-    while time.time() < deadline and not calls:
+    while time.time() < deadline and not started:
         root.update()
         time.sleep(0.02)
-    assert calls
+    assert started
     root.destroy()
     controller.close()
 
@@ -216,3 +223,117 @@ def test_sender_selection_reloads_only_that_sender(cache_path):
         assert "sender00002@example.com" in from_label
     root.destroy()
     controller.close()
+
+
+def test_stale_background_view_does_not_restore_old_selection(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 40, 4)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    app.sender_tree.selection_set("sender00001@example.com")
+    app._on_sender_selected()
+    stale = app._compute_view_model({**app._view_snapshot(), "generation": app._view_generation})
+    app.sender_tree.selection_set("sender00002@example.com")
+    app._on_sender_selected()
+    app.refresh_views()
+    app._ui_queue.put(("views", stale))
+    app._poll_queue()
+    assert app.sender_tree.selection() == ("sender00002@example.com",)
+    root.destroy()
+    controller.close()
+
+
+def test_sync_refresh_does_not_clear_running_background_flag(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    app = SpamCleanerApp(root, controller=controller)
+    app._view_refresh_running = True
+    app.refresh_views()
+    assert app._view_refresh_running is True
+    root.destroy()
+    controller.close()
+
+
+def test_background_compute_does_not_mutate_controller_query(controller):
+    _fill(controller, 20, 4)
+    controller.query = "keep-me"
+    controller.sort_key = controller.sort_key
+    from email_cleanup_tool.ui.app import SpamCleanerApp
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+        root.withdraw()
+    except tk.TclError:
+        return
+    app = SpamCleanerApp(root, controller=controller)
+    snapshot = app._view_snapshot()
+    snapshot["query"] = "sender00001"
+    snapshot["generation"] = 1
+    app._compute_view_model(snapshot)
+    assert controller.query == "keep-me"
+    root.destroy()
+
+
+def test_filtered_out_sender_falls_back_to_all_senders(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 40, 4)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    app.sender_tree.selection_set("sender00001@example.com")
+    app._on_sender_selected()
+    app.search_var.set("sender00002")
+    app.refresh_views()
+    assert app.sender_tree.selection() == ("__all_senders__",) or "sender00002@example.com" in app.sender_tree.selection()
+    selected = app._selected_sender_emails()
+    messages = app.message_tree.get_children()
+    if not selected:
+        assert "Selected" not in app.status_var.get()
+    else:
+        assert selected == ["sender00002@example.com"]
+    assert messages
+    root.destroy()
+    controller.close()
+
+
+def test_apply_view_model_does_not_mark_pending_just_because_busy(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 12, 3)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    app._busy = True
+    app._view_refresh_pending = False
+    snapshot = app._view_snapshot()
+    snapshot["generation"] = app._begin_view_generation()
+    model = app._compute_view_model(snapshot)
+    app._apply_view_model(model, background=True)
+    assert app._view_refresh_pending is False
+    root.destroy()
+    controller.close()
+
+
+def test_quick_filter_matches_unicode_case(controller):
+    controller.backend = _FakeBackend()
+    controller.folder = FolderId.INBOX
+    controller.cache.upsert_messages(
+        controller.account_key,
+        "INBOX",
+        [
+            SpamMessage(
+                msg_id="1",
+                sender_email="anna@example.com",
+                display_name="Änna",
+                subject="Ärger im Büro",
+                date=datetime(2026, 12, 2, tzinfo=timezone.utc),
+                size_bytes=100,
+            )
+        ],
+    )
+    controller.query = "ärger"
+    groups = controller.cached_sender_groups()
+    assert [group.email for group in groups] == ["anna@example.com"]
+    messages = controller.cached_messages()
+    assert messages and messages[0].subject == "Ärger im Büro"

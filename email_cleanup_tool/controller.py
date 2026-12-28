@@ -81,46 +81,59 @@ class SpamCleanerController:
             raise RuntimeError("Connect to a mailbox first.")
         return self.backend
 
-    def _all_sender_groups(self) -> list[SenderGroup]:
-        token = (self.account_key, self.folder.value, self.cache.generation)
+    def _all_sender_groups(self, folder: Optional[FolderId] = None) -> list[SenderGroup]:
+        folder_id = folder or self.folder
+        token = (self.account_key, folder_id.value, self.cache.generation)
         if self._sender_groups_cache is not None and self._sender_groups_token == token:
             return self._sender_groups_cache
-        groups = self.cache.list_senders(self.account_key, self.folder.value)
+        groups = self.cache.list_senders(self.account_key, folder_id.value)
         self._sender_groups_cache = groups
         self._sender_groups_token = token
         return groups
 
-    def cached_sender_groups(self) -> list[SenderGroup]:
+    def cached_sender_groups(
+        self,
+        query: Optional[str] = None,
+        sort_key: Optional[SortKey] = None,
+        folder: Optional[FolderId] = None,
+    ) -> list[SenderGroup]:
         if not self.account_key:
             return []
-        groups = self._all_sender_groups()
-        query = (self.query or "").strip()
-        if query:
+        folder_id = folder or self.folder
+        groups = self._all_sender_groups(folder_id)
+        query_text = (self.query if query is None else query) or ""
+        query_text = query_text.strip()
+        if query_text:
             matching = self.cache.sender_emails_matching_query(
-                self.account_key, self.folder.value, query
+                self.account_key, folder_id.value, query_text
             )
             groups = [group for group in groups if group.email in matching]
-        return sort_senders(groups, self.sort_key)
+        return sort_senders(groups, self.sort_key if sort_key is None else sort_key)
 
     def cached_messages(
         self,
         sender_emails: Optional[Sequence[str]] = None,
         limit: int = MESSAGE_LIST_LIMIT,
+        query: Optional[str] = None,
+        folder: Optional[FolderId] = None,
+        order_column: Optional[str] = None,
+        descending: Optional[bool] = None,
     ) -> list[SpamMessage]:
         if not self.account_key:
             return []
-        query = (self.query or "").strip()
+        folder_id = folder or self.folder
+        query_text = (self.query if query is None else query) or ""
         # SQLite applies the Quick Filter, sort, and 2,000-row window so a
         # 500,000-message folder is never materialized in Python just to
         # paint the message pane.
         return self.cache.list_messages(
             self.account_key,
-            self.folder.value,
+            folder_id.value,
             sender_emails=sender_emails,
             limit=limit,
-            order_column=self.message_sort_column,
-            descending=self.message_sort_desc,
-            query=query,
+            order_column=self.message_sort_column if order_column is None else order_column,
+            descending=self.message_sort_desc if descending is None else descending,
+            query=query_text.strip(),
         )
 
     def indexed_count(self) -> int:
@@ -350,17 +363,35 @@ class SpamCleanerController:
             result.freed_bytes = freed if result.deleted else 0
         return result
 
-    def status_summary(self, selected_senders: int = 0, selected_messages: int = 0) -> str:
+    def status_summary(
+        self,
+        selected_senders: int = 0,
+        selected_messages: int = 0,
+        folder: Optional[FolderId] = None,
+    ) -> str:
+        folder_id = folder or self.folder
         backend_name = self.backend.name if self.backend else "Not connected"
         account = self.backend.account_label() if self.backend else ""
-        state = self.sync_state()
-        indexed = self.indexed_count()
-        senders = (
-            len(self._all_sender_groups())
+        state = (
+            self.cache.get_sync_state(self.account_key, folder_id.value)
+            if self.account_key
+            else None
+        )
+        indexed = (
+            self.cache.count_messages(self.account_key, folder_id.value)
             if self.account_key
             else 0
         )
-        size = format_size_mb(self.indexed_size_bytes())
+        senders = (
+            len(self._all_sender_groups(folder_id))
+            if self.account_key
+            else 0
+        )
+        size = format_size_mb(
+            self.cache.total_size_bytes(self.account_key, folder_id.value)
+            if self.account_key
+            else 0
+        )
         estimate = ""
         if state and state.estimated_total:
             estimate = f" / ~{state.estimated_total} in folder"
@@ -370,7 +401,7 @@ class SpamCleanerController:
             selection = f"  |  Selected {selected_senders} sender(s), {selected_messages} message(s)"
         account_bit = f" ({account})" if account else ""
         return (
-            f"{backend_name}{account_bit}  |  {self.folder.label}  |  "
+            f"{backend_name}{account_bit}  |  {folder_id.label}  |  "
             f"{indexed} indexed{estimate}  |  {senders} senders  |  {size}  |  {complete}"
             f"{selection}"
         )

@@ -57,6 +57,8 @@ class SpamCleanerApp:
         self._last_refresh_duration = 0.0
         self._view_refresh_pending = False
         self._view_refresh_running = False
+        self._view_generation = 0
+        self._suppress_sender_select = False
         self._search_after: Optional[str] = None
 
         self.folder_var = tk.StringVar(value="Inbox")
@@ -310,11 +312,19 @@ class SpamCleanerApp:
                 self.root.after_cancel(self._search_after)
             except Exception:
                 pass
-        self._search_after = self.root.after(SEARCH_DEBOUNCE_MS, self.refresh_views)
+        self._search_after = self.root.after(SEARCH_DEBOUNCE_MS, self._start_interactive_view_refresh)
 
     def _refresh_interval(self) -> float:
         # Leave the Tk thread free for at least as long as the last rebuild took.
         return max(VIEW_REFRESH_MIN_INTERVAL_S, float(self._last_refresh_duration) * 2.0)
+
+    def _begin_view_generation(self) -> int:
+        self._view_generation += 1
+        return self._view_generation
+
+    def _start_interactive_view_refresh(self) -> None:
+        self._search_after = None
+        self._start_background_view_refresh()
 
     def _apply_view_refresh(self, *, force: bool) -> None:
         now = time.monotonic()
@@ -342,30 +352,56 @@ class SpamCleanerApp:
         return {
             "query": self.search_var.get(),
             "sort_key": self._sort_key_from_label(),
-            "selected": selected,
             "sender_emails": senders,
             "message_sort_column": self.controller.message_sort_column,
             "message_sort_desc": self.controller.message_sort_desc,
+            "folder": self.controller.folder,
+            "account_key": self.controller.account_key,
         }
 
     def _compute_view_model(self, snapshot: dict) -> dict:
-        self.controller.query = snapshot["query"]
-        self.controller.sort_key = snapshot["sort_key"]
-        self.controller.message_sort_column = snapshot["message_sort_column"]
-        self.controller.message_sort_desc = snapshot["message_sort_desc"]
-        groups = self.controller.cached_sender_groups()
-        total_count = self.controller.indexed_count()
-        total_size = self.controller.indexed_size_bytes()
-        messages = self.controller.cached_messages(snapshot["sender_emails"] or None)
-        selected_messages = len(messages) if snapshot["sender_emails"] else 0
-        status = self.controller.status_summary(len(snapshot["sender_emails"]), selected_messages)
+        # Use only the immutable snapshot. Do not write controller.query/sort
+        # from a background thread.
+        groups = self.controller.cached_sender_groups(
+            query=snapshot["query"],
+            sort_key=snapshot["sort_key"],
+            folder=snapshot["folder"],
+        )
+        visible = {group.email for group in groups}
+        sender_emails = [email for email in snapshot["sender_emails"] if email in visible]
+        folder = snapshot["folder"]
+        total_count = (
+            self.controller.cache.count_messages(snapshot["account_key"], folder.value)
+            if snapshot["account_key"]
+            else 0
+        )
+        total_size = (
+            self.controller.cache.total_size_bytes(snapshot["account_key"], folder.value)
+            if snapshot["account_key"]
+            else 0
+        )
+        messages = self.controller.cached_messages(
+            sender_emails or None,
+            query=snapshot["query"],
+            folder=folder,
+            order_column=snapshot["message_sort_column"],
+            descending=snapshot["message_sort_desc"],
+        )
+        selected_messages = len(messages) if sender_emails else 0
+        status = self.controller.status_summary(
+            len(sender_emails), selected_messages, folder=folder
+        )
         return {
+            "generation": snapshot["generation"],
             "groups": groups,
             "total_count": total_count,
             "total_size": total_size,
             "messages": messages,
-            "selected": snapshot["selected"],
+            "sender_emails": sender_emails,
             "status": status,
+            "query": snapshot["query"],
+            "sort_key": snapshot["sort_key"],
+            "folder": folder,
         }
 
     def _start_background_view_refresh(self) -> None:
@@ -374,7 +410,7 @@ class SpamCleanerApp:
             return
         self._view_refresh_running = True
         snapshot = self._view_snapshot()
-
+        snapshot["generation"] = self._begin_view_generation()
         started = time.monotonic()
 
         def work() -> None:
@@ -387,9 +423,21 @@ class SpamCleanerApp:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_view_model(self, model: dict) -> None:
+    def _finish_background_view_refresh(self) -> None:
+        self._view_refresh_running = False
+        if self._view_refresh_pending:
+            self._view_refresh_pending = False
+            self._start_background_view_refresh()
+
+    def _apply_view_model(self, model: dict, *, background: bool = False) -> None:
+        if model.get("generation") != self._view_generation:
+            if background:
+                self._finish_background_view_refresh()
+            return
         started = time.monotonic()
-        selected = set(model.get("selected") or [])
+        # Keep the selection the user has now. A stale snapshot must never
+        # change which senders Delete would act on.
+        current_selection = set(self.sender_tree.selection())
         for item in self.sender_tree.get_children():
             self.sender_tree.delete(item)
         self.sender_tree.insert(
@@ -414,20 +462,43 @@ class SpamCleanerApp:
                 ),
                 tags=(tag,),
             )
-        restore = [iid for iid in selected if self.sender_tree.exists(iid)]
-        if restore:
-            self.sender_tree.selection_set(restore)
-        elif self.sender_tree.exists(ALL_SENDERS_IID):
-            self.sender_tree.selection_set(ALL_SENDERS_IID)
-        self._paint_messages(model["messages"])
-        self.status_var.set(model["status"])
+        restore = [iid for iid in current_selection if self.sender_tree.exists(iid)]
+        self._suppress_sender_select = True
+        try:
+            if restore:
+                self.sender_tree.selection_set(restore)
+            elif self.sender_tree.exists(ALL_SENDERS_IID):
+                self.sender_tree.selection_set(ALL_SENDERS_IID)
+        finally:
+            self._suppress_sender_select = False
+        self.controller.query = model.get("query") or ""
+        if model.get("sort_key") is not None:
+            self.controller.sort_key = model["sort_key"]
+        painted_senders = self._selected_sender_emails()
+        if painted_senders != list(model.get("sender_emails") or []):
+            # Selection at paint time wins. Recompute messages for what is
+            # actually selected so the tree, messages, and status stay aligned.
+            messages = self.controller.cached_messages(
+                painted_senders or None,
+                query=model.get("query"),
+                folder=model.get("folder"),
+            )
+            status = self.controller.status_summary(
+                len(painted_senders),
+                len(messages) if painted_senders else 0,
+                folder=model.get("folder"),
+            )
+        else:
+            messages = model["messages"]
+            status = model["status"]
+        self._paint_messages(messages)
+        self.status_var.set(status)
         finished = time.monotonic()
         started_at = float(model.get("started") or started)
         self._last_refresh_duration = finished - started_at
         self._last_view_refresh = finished
-        self._view_refresh_running = False
-        if self._busy:
-            self._view_refresh_pending = True
+        if background:
+            self._finish_background_view_refresh()
 
     def _poll_queue(self) -> None:
         saw_refresh = False
@@ -451,9 +522,9 @@ class SpamCleanerApp:
                 elif kind == "refresh":
                     saw_refresh = True
                 elif kind == "views":
-                    self._apply_view_model(payload)
+                    self._apply_view_model(payload, background=True)
                 elif kind == "views_error":
-                    self._view_refresh_running = False
+                    self._finish_background_view_refresh()
         except queue.Empty:
             pass
         if force_refresh:
@@ -548,6 +619,7 @@ class SpamCleanerApp:
 
     def _on_folder_changed(self) -> None:
         self.controller.folder = self._current_folder()
+        self._begin_view_generation()
         self.refresh_views()
         if self.controller.backend and self.controller.indexed_count() == 0:
             self.load_more()
@@ -648,8 +720,12 @@ class SpamCleanerApp:
     # --------------------------------------------------------------- views
     def refresh_views(self) -> None:
         snapshot = self._view_snapshot()
+        snapshot["generation"] = self._begin_view_generation()
+        # Keep controller fields in sync for later selection/status actions.
+        self.controller.query = snapshot["query"]
+        self.controller.sort_key = snapshot["sort_key"]
         model = self._compute_view_model(snapshot)
-        self._apply_view_model(model)
+        self._apply_view_model(model, background=False)
 
     def _selected_sender_emails(self) -> list[str]:
         selected = list(self.sender_tree.selection())
@@ -685,6 +761,9 @@ class SpamCleanerApp:
         self._paint_messages(self.controller.cached_messages(senders or None))
 
     def _on_sender_selected(self) -> None:
+        if self._suppress_sender_select:
+            return
+        self._begin_view_generation()
         self._reload_messages()
         self._update_status()
 
