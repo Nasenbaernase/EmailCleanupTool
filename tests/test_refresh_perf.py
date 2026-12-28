@@ -95,6 +95,82 @@ def test_poll_queue_coalesces_chunk_refreshes_and_keeps_progress(cache_path):
     controller.close()
 
 
+def test_refresh_interval_grows_with_last_refresh_duration(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    app = SpamCleanerApp(root, controller=controller)
+    app._last_refresh_duration = 1.4
+    assert app._refresh_interval() >= 2.8
+    app._busy = True
+    app._last_view_refresh = time.monotonic()
+    calls: list[int] = []
+    app.refresh_views = lambda: calls.append(1)  # type: ignore[method-assign]
+    app._request_refresh()
+    app._poll_queue()
+    assert calls == []
+    assert app._view_refresh_pending is True
+    root.destroy()
+    controller.close()
+
+
+def test_search_trace_is_debounced(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    app = SpamCleanerApp(root, controller=controller)
+    calls: list[int] = []
+    original = app.refresh_views
+
+    def spy() -> None:
+        calls.append(1)
+        original()
+
+    app.refresh_views = spy  # type: ignore[method-assign]
+    app.search_var.set("s")
+    app.search_var.set("se")
+    app.search_var.set("sender")
+    assert calls == []
+    root.update()
+    deadline = time.time() + 1.0
+    while time.time() < deadline and not calls:
+        root.update()
+        time.sleep(0.02)
+    assert calls
+    root.destroy()
+    controller.close()
+
+
+def test_sender_groups_are_reused_until_cache_changes(controller):
+    _fill(controller, 80, 8)
+    calls = {"n": 0}
+    original = controller.cache.list_senders
+
+    def spy(account_key, folder):
+        calls["n"] += 1
+        return original(account_key, folder)
+
+    controller.cache.list_senders = spy  # type: ignore[method-assign]
+    first = controller.cached_sender_groups()
+    second = controller.cached_sender_groups()
+    assert [g.email for g in first] == [g.email for g in second]
+    assert calls["n"] == 1
+    controller.cache.upsert_messages(
+        controller.account_key,
+        "INBOX",
+        [_msg(1000, 8)],
+    )
+    controller.cached_sender_groups()
+    assert calls["n"] == 2
+
+
+def test_filtered_messages_do_not_need_the_whole_folder(controller):
+    _fill(controller, 2500, 25)
+    controller.query = "sender00003"
+    messages = controller.cached_messages()
+    assert messages
+    assert all("sender00003" in item.sender_email or "sender00003" in item.subject for item in messages)
+    assert len(messages) <= 2000
+
+
 def test_throttled_refresh_still_paints_final_state(cache_path):
     root = _tk_or_skip()
     controller = SpamCleanerController(cache_path=cache_path)
