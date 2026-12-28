@@ -208,3 +208,13 @@ git archive --format=zip --prefix=email-cleanup-tool/ -o /opt/cursor/artifacts/e
 ```
 
 The archive contains git-tracked files only. SQLite caches, `credentials.json`, and `token.json` are excluded.
+
+## Architecture diagram added (2026-12-28)
+
+The owner asked to add the architecture diagram to the repository so the design can be reviewed visually on GitHub.
+
+- Stored the PNG unchanged at `docs/email-cleanup-tool-architecture.png`.
+- Embedded it in `docs/ARCHITECTURE.md` with a relative Markdown image link. The rest of that document is unchanged.
+- Application code was not modified.
+
+The diagram shows the Tkinter GUI, controller, SQLite header cache, and pluggable Demo / IMAP / Gmail API backends.
