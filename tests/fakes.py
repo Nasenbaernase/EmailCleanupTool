@@ -308,14 +308,24 @@ class FakeIMAP:
                     message.deleted = True
         return "OK", [b"STORE"]
 
+    def _record_copyuid(self, source_uids: list[int], dest_uids: list[int]) -> None:
+        if not source_uids or not dest_uids:
+            return
+        payload = f"{self.uidvalidity} {','.join(str(uid) for uid in source_uids)} {','.join(str(uid) for uid in dest_uids)}"
+        self.untagged_responses["COPYUID"] = [payload.encode("ascii")]
+
     def _copy(self, args):
         uid_set, dest = args[0], str(args[1]).strip('"')
         dest_l = dest.lower()
         dest_key = "TRASH" if any(token in dest_l for token in ("trash", "bin", "deleted")) else dest
         next_uid = max((m.uid for m in self.messages), default=0) + 1
+        source_uids: list[int] = []
+        dest_uids: list[int] = []
         for uid in self._parse_uid_set(uid_set):
             for message in list(self.messages):
                 if message.uid == uid and message.folder == self._folder_key():
+                    source_uids.append(uid)
+                    dest_uids.append(next_uid)
                     clone = FakeImapMessage(
                         uid=next_uid,
                         from_header=message.from_header,
@@ -329,6 +339,7 @@ class FakeIMAP:
                     next_uid += 1
                     self.messages.append(clone)
         self._rebuild_index()
+        self._record_copyuid(source_uids, dest_uids)
         return "OK", [b"COPY"]
 
     def _move(self, args):

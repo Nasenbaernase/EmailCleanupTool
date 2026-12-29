@@ -78,6 +78,25 @@ def test_from_header_uses_first_valid_address_and_rejects_non_mailboxes():
     assert addr_bad == "(unknown sender)"
 
 
+def test_bracketed_address_wins_over_address_like_display_names():
+    _name, addr = parse_from_header("News@Site <news@site.com>")
+    assert addr == "news@site.com"
+    _name_b, addr_b = parse_from_header("Bob [ACME] <bob@x.com>")
+    assert addr_b == "bob@x.com"
+    _name_c, addr_c = parse_from_header("bob@bank.com <evil@evil.com>")
+    assert addr_c == "evil@evil.com"
+    _name_d, addr_d = parse_from_header("user@localhost")
+    assert addr_d == "user@localhost"
+
+
+def test_one_latin1_subject_does_not_change_utf8_from():
+    raw = "From: José <josé@example.com>\r\nSubject: ".encode("utf-8") + b"caf\xe9\r\n\r\n"
+    headers = parse_header_bytes(raw)
+    _name, addr = parse_from_header(headers["from"])
+    assert addr == "josé@example.com"
+    assert "caf" in headers["subject"]
+
+
 def test_encoded_display_name_cannot_spoof_the_mailbox():
     raw = "=?UTF-8?B?QWxpY2UgPGFsaWNlQGV4YW1wbGUuY29tPg==?= <evil@example.com>"
     _name, addr = parse_from_header(raw)

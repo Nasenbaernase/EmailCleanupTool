@@ -629,3 +629,35 @@ Result: **157 passed**.
 | GUI background refresh | 0.977 s |
 
 The previous GUI Quick Filter measurement was 2.538 s.
+
+## Folder context and shared IMAP connection (2026-12-28)
+
+QA retested `3f0deb1` and confirmed the previous findings were fixed. These new findings were fixed on PR #4. PR #3 was not modified. Refresh still loads older mail until the folder is fully indexed.
+
+### Findings and fixes
+
+1. **Folder switch during delete or load.** Each load, preload, delete resolution, delete, reconcile, and body fetch captures the backend, account, and folder when it starts. Resolved delete ids carry that folder, account, and UIDVALIDITY. The folder dropdown is disabled while busy, and a folder-change event during a busy operation is ignored.
+2. **Shared IMAP connection.** Every public IMAP operation holds a reentrant lock for the whole call. `_uid_store_deleted` takes an explicit mailbox instead of `self._selected`. A preview waits on a worker thread and shows that it is waiting. Gmail permanent delete uses COPYUID from MOVE or COPY when the server provides it, instead of one X-GM-MSGID search per message.
+3. **Legacy header compare.** Cached and server headers are compared with whitespace and unfolding ignored. Size and date are the immutable checks. A formatting-only subject difference does not reset the folder cache.
+4. **Gmail permanent delete lookup failure.** If mail was moved to Trash but could not be expunged, the error says so, and those source rows are removed from the cache.
+5. **From parsing.** `user@localhost`, `News@Site <news@site.com>`, and `Bob [ACME] <bob@x.com>` use the real mailbox. The bracketed addr-spec wins over an address-like display name.
+6. **Per-header decoding.** Each header is decoded separately, so a Latin-1 Subject does not change a UTF-8 From.
+7. **Stale senders.** A one-time migration rewrites invalid cached senders such as `not` to `(unknown sender)`.
+8. **Display-name spoofing.** The bracketed address is chosen deterministically, so `bob@bank.com <evil@evil.com>` is `evil@evil.com` on every supported Python.
+9. **Preview cache.** Preview bodies are keyed by account, folder, UIDVALIDITY, and UID. A late result from another folder is dropped.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **165 passed**.
+
+500,000-message GUI timings:
+
+| Step | Result |
+| --- | --- |
+| GUI `refresh_views()` | 0.622 s |
+| GUI Quick Filter | 0.908 s |
+

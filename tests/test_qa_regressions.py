@@ -628,11 +628,11 @@ def test_repeated_all_search_sees_newly_arrived_mail(controller):
     controller.folder = FolderId.SPAM
     controller.connect(backend)
     controller.load_page(resume=False)
-    first = controller.resolve_delete_ids(["alice@example.com"], DeleteScope.ALL_IN_FOLDER)
+    first = controller.resolve_delete_ids(["alice@example.com"], DeleteScope.ALL_IN_FOLDER).ids
     assert first == ["1"]
     fake.messages.append(_imap_msg(2, "Alice <alice@example.com>"))
     fake._rebuild_index()
-    second = controller.resolve_delete_ids(["alice@example.com"], DeleteScope.ALL_IN_FOLDER)
+    second = controller.resolve_delete_ids(["alice@example.com"], DeleteScope.ALL_IN_FOLDER).ids
     assert second == ["2", "1"] or second == ["1", "2"]
     backend.disconnect()
 
@@ -730,6 +730,136 @@ def test_gmail_permanent_delete_checks_uidplus_before_move():
     assert not any(cmd[0] == "UID" and cmd[1] in {"MOVE", "COPY"} for cmd in fake.commands)
     assert any(m.uid == 1 and m.folder == "SPAM" for m in fake.messages)
     backend.disconnect()
+
+
+def test_delete_uses_the_folder_captured_when_ids_were_resolved(controller):
+    spam = FakeIMAP(
+        [
+            FakeImapMessage(i, "S <s@example.com>", f"Spam {i}", "Sat, 20 Dec 2026 10:00:00 +0000", 100, "b", 1000 + i, "SPAM")
+            for i in range(1, 6)
+        ]
+        + [
+            FakeImapMessage(i, "K <keep@example.com>", f"Keep {i}", "Sat, 20 Dec 2026 10:00:00 +0000", 100, "b", 2000 + i, "INBOX")
+            for i in range(1, 6)
+        ]
+    )
+    backend = _backend(spam)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 10
+    controller.load_page(resume=False)
+    resolved = controller.resolve_delete_ids(["s@example.com"], DeleteScope.LOADED)
+    controller.folder = FolderId.INBOX
+    result = controller.delete_messages(resolved, DeleteMode.TRASH)
+    assert result.deleted == 5
+    inbox_left = [m for m in spam.messages if m.folder == "INBOX" and not getattr(m, "deleted", False)]
+    assert len(inbox_left) == 5
+    backend.disconnect()
+
+
+def test_load_page_keeps_writing_to_the_folder_it_started_in(controller):
+    fake = FakeIMAP(
+        [_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 4)]
+        + [
+            FakeImapMessage(i, "K <keep@example.com>", f"Keep {i}", "Sat, 20 Dec 2026 10:00:00 +0000", 100, "b", 2000 + i, "INBOX")
+            for i in range(1, 3)
+        ]
+    )
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 10
+
+    def switch_folder() -> None:
+        controller.folder = FolderId.INBOX
+
+    controller.load_page(resume=False, on_saved=switch_folder)
+    assert controller.cache.count_messages(controller.account_key, "SPAM") == 3
+    assert controller.cache.get_sync_state(controller.account_key, "INBOX").cursor.oldest_uid in (None, "")
+    backend.disconnect()
+
+
+def test_preview_during_delete_does_not_expunge_the_wrong_mailbox():
+    fake = FakeIMAP(
+        [_imap_msg(1, "S <s@example.com>")]
+        + [
+            FakeImapMessage(7, "Other <o@example.com>", "Spam 7", "Sat, 20 Dec 2026 10:00:00 +0000", 100, "b", 3007, "SPAM")
+        ]
+    )
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.gmail.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    original_store = backend._uid_store_deleted
+
+    def store_after_preview(mailbox, uid_set):
+        backend.get_message_body(FolderId.SPAM, "7")
+        return original_store(mailbox, uid_set)
+
+    backend._uid_store_deleted = store_after_preview  # type: ignore[method-assign]
+    result = backend.delete_ids(FolderId.SPAM, ["1"], DeleteMode.PERMANENT)
+    assert result.deleted == 1
+    spam_left = [m.uid for m in fake.messages if m.folder == "SPAM" and not getattr(m, "deleted", False)]
+    assert 7 in spam_left
+    backend.disconnect()
+
+
+def test_legacy_header_compare_tolerates_subject_whitespace(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 4)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.load_page(resume=False)
+    with controller.cache._lock:
+        controller.cache._conn.execute(
+            "UPDATE messages SET subject=? WHERE msg_id='1'",
+            ("Msg  1",),
+        )
+        controller.cache._conn.execute(
+            "UPDATE sync_state SET uidvalidity='' WHERE account_key=? AND folder=?",
+            (controller.account_key, "SPAM"),
+        )
+        controller.cache._conn.commit()
+    controller.load_page(resume=True)
+    assert controller.indexed_count() == 3
+    backend.disconnect()
+
+
+def test_stale_invalid_senders_are_rewritten_once(cache_path):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from email_cleanup_tool.cache import HeaderCache
+    from email_cleanup_tool.models import SpamMessage
+
+    cache = HeaderCache(cache_path)
+    cache.upsert_messages(
+        "imap:user@example.com",
+        "INBOX",
+        [
+            SpamMessage(
+                msg_id="1",
+                sender_email="ok@example.com",
+                display_name="Ok",
+                subject="Hi",
+                date=datetime(2026, 12, 20, tzinfo=timezone.utc),
+                size_bytes=10,
+            )
+        ],
+    )
+    cache.close()
+    raw = sqlite3.connect(cache_path)
+    raw.execute("PRAGMA user_version=2")
+    raw.execute("UPDATE messages SET sender_email='not' WHERE msg_id='1'")
+    raw.commit()
+    raw.close()
+    upgraded = HeaderCache(cache_path)
+    groups = upgraded.list_senders("imap:user@example.com", "INBOX")
+    upgraded.close()
+    assert [group.email for group in groups] == ["(unknown sender)"]
 
 
 def test_untrustworthy_sender_is_never_deleted(controller):

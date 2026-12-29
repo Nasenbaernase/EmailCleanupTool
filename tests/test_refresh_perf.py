@@ -565,6 +565,20 @@ def test_selection_mismatch_does_not_paint_stale_messages(cache_path):
     controller.close()
 
 
+def test_folder_dropdown_is_disabled_while_busy(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    app = SpamCleanerApp(root, controller=controller)
+    app._set_busy(True)
+    assert str(app.folder_combo.cget("state")) == "disabled"
+    app.folder_var.set("Spam")
+    app._on_folder_changed()
+    assert controller.folder == FolderId.INBOX
+    app._set_busy(False)
+    root.destroy()
+    controller.close()
+
+
 def test_quick_filter_matches_unicode_case(controller):
     controller.backend = _FakeBackend()
     controller.folder = FolderId.INBOX

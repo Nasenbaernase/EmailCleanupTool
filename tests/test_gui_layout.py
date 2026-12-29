@@ -29,10 +29,10 @@ def test_controller_structure_without_gui(controller):
     assert hasattr(controller, "cached_sender_groups")
     assert hasattr(controller, "resolve_delete_ids")
     assert controller.indexed_count() >= 25
-    ids = controller.resolve_delete_ids(
+    resolved = controller.resolve_delete_ids(
         ["promo@deals-blast.example"], DeleteScope.ALL_IN_FOLDER
     )
-    assert ids
+    assert resolved.ids
 
 
 def test_three_pane_layout_columns_and_toolbar(cache_path):
