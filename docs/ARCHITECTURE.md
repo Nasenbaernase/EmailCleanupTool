@@ -4,7 +4,7 @@ Email Cleanup Tool is a local Tkinter desktop app. All mailbox access goes throu
 
 ![Email Cleanup Tool architecture diagram](email-cleanup-tool-architecture.png)
 
-The diagram above still labels the third backend **Gmail API**. That drawing was not updated. The current Gmail path is IMAP to `imap.gmail.com` with Google OAuth 2.0 (SASL XOAUTH2), not the Gmail REST API.
+The diagram shows the current design: Demo, generic IMAP, and Gmail IMAP with Google sign-in. The Gmail path is `imap.gmail.com` with OAuth 2.0 and SASL XOAUTH2.
 
 ## Module layout
 
@@ -55,7 +55,7 @@ The default folder is **Inbox**. Spam remains selectable in the toolbar dropdown
 3. **Dropped connections** reconnect and retry the current command. Gmail IMAP OAuth sessions last about as long as the access token (usually an hour); the backend refreshes the token and signs in again.
 4. **Load More** resumes from the saved cursor. **Stop / Cancel** sets a threading event. Headers are written to SQLite as each chunk arrives, and resume skips UIDs already cached without skipping unfetched messages or marking the folder complete early.
 5. **Bodies** stay on the server until a message is selected in the reading pane.
-6. **Sender wipe across the whole folder** uses IMAP `UID SEARCH FROM "<email>"`, then deletes in chunks of 100 UIDs. **Move to Trash** is the default. Permanent delete on Gmail IMAP uses the already-granted full-mail scope and still requires both confirmation dialogs.
+6. **Sender wipe across the whole folder** uses IMAP `UID SEARCH FROM` only as a candidate list. Each candidate's From header is fetched and kept only when the parsed address exactly matches the selected sender. Deletes use `UID MOVE` or `UID EXPUNGE`, never a folder-wide `EXPUNGE`. **Move to Trash** is the default. If no Trash folder is found, the delete stops and asks for a Trash folder name.
 
 Sender totals and the status bar show **megabytes**. Individual messages show KB or MB. SQLite keeps exact `size_bytes` so sorting and sums stay accurate.
 

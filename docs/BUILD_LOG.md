@@ -476,3 +476,41 @@ python3 -m pytest --override-ini addopts= -q
 Result: **102 passed**.
 
 A real Tk event-loop smoke test typed a Quick Filter, selected a sender while the background compute was running, and clicked around afterward. The filtered sender list and `controller.query` stayed in place.
+
+## Independent QA fixes (2026-12-29)
+
+Independent QA tested PR #4, which includes PR #3. The owner asked for every finding to be fixed before a retest. PR #3 was not modified.
+
+### Findings and fixes
+
+1. **Look-alike sender deletes.** IMAP `FROM` is a substring match. `search_sender_ids` now fetches From headers in chunks of 400 and keeps a UID only when the parsed address exactly equals the selected sender. Unparseable From headers are dropped. Search strings are quoted and escaped.
+2. **UIDVALIDITY.** The live UIDVALIDITY is stored per account and folder. A change discards only that folder's local cache and resyncs. Deletes refuse to run unless the live UIDVALIDITY matches the stored one. An older cache with no stored value is kept only if a sample of cached UIDs still exists on the server; otherwise that folder cache is reset.
+3. **New-mail gaps.** Refresh of new mail now takes the next contiguous UIDs after `newest_uid`, limited by the Headers count. Cancel advances `newest_uid` only through fetched mail. `newest_uid` stays the high-water mark while older pages load, and a regressed stored value is repaired from the highest cached UID.
+4. **Expunge.** Deletes use `UID EXPUNGE` and check the response. Folder-wide `EXPUNGE` is not used. Without MOVE and UIDPLUS, the delete fails closed and tries to clear the `\\Deleted` flag.
+5. **Refresh still loads older mail** until the folder is fully indexed. That behavior is unchanged and is documented in the README.
+6. **Cancel on the first page** now keeps `oldest_uid` from the headers already fetched.
+7. **Mail deleted elsewhere.** Refresh reconciles a bounded window of cached UIDs and removes a row only when a successful fetch shows the server no longer has it.
+8. **Selected count.** The status bar shows the true selected message count and says when the pane is showing only the first 2,000.
+9. **UI stalls.** Sender selection and the final refresh run off the Tk thread. A background refresh clears the pending load flag when it starts. Stale-result checks stay in place.
+10. **OAuth tokens** are written atomically with mode 0600. A token with no recorded scopes is rejected, because it cannot prove IMAP access.
+11. **Missing Trash.** The app no longer guesses the name `Trash`. Delete stops with a message asking the user to set the Trash folder.
+12. **Addresses and sizes.** `"alice.bob"@example.com` groups with `alice.bob@example.com`. Sizes under 0.01 MB show KB instead of `0.00 MB`. The architecture diagram now shows Gmail IMAP OAuth.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **116 passed**.
+
+500,000-message timings after these fixes:
+
+| Step | Result |
+| --- | --- |
+| Sender list | 0.824 s |
+| Quick Filter in the controller | 0.651 s |
+| Selected sender count | 0.000 s |
+| Fake IMAP preload of 500,000 headers | 122.968 s, folder complete |
+
+The preload is slower than the earlier 80 s run because each page now checks UIDVALIDITY and the fake server does more bookkeeping. Sender-list and filter times stayed under one second.

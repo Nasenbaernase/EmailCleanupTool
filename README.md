@@ -91,7 +91,7 @@ Keyboard shortcuts: **F5** refresh, **Delete** bulk-delete, **Ctrl+F** focus the
 The app never downloads an entire 500,000-message Inbox at once.
 
 - Type a header count in **Headers** (default **1000**) and click **OK** or press Enter. The app validates that the value is a positive integer, stores it, and updates the status bar. **OK does not start a download.**
-- Click **Refresh** to load up to that many headers. The default is **1000**.
+- Click **Refresh** to load up to that many headers. The default is **1000**. Until the folder index is complete, Refresh keeps loading the next older window. After the index is complete, Refresh loads new mail that arrived since the last high-water mark.
 - **Load More** continues from the saved cursor (IMAP UID window, newest first).
 - **Stop / Cancel** pauses loading; headers already fetched stay in the local SQLite cache.
 - **Pre-load Index** keeps paging in the background until the folder is fully indexed.
@@ -102,7 +102,7 @@ The app never downloads an entire 500,000-message Inbox at once.
 - Quick Filter waits briefly after typing, then searches the local cache.
 - Gmail IMAP downloads headers and sizes only (`BODY.PEEK`), so messages are not marked read and bandwidth stays well below Gmail’s roughly 2,500 MB/day IMAP download limit for header indexing.
 
-To wipe a spammer you spotted in the newest page, choose **Find and delete ALL emails from the selected sender(s)** in the confirmation dialog. The app searches the server (`from:` / IMAP `FROM`) and deletes in batches, without downloading every header in the folder.
+To wipe a spammer you spotted in the newest page, choose **Find and delete ALL emails from the selected sender(s)** in the confirmation dialog. IMAP `FROM` search is only a candidate list. The app fetches each candidate's From header and deletes a message only when the parsed address exactly matches the selected sender.
 
 ### Deletion safety
 
