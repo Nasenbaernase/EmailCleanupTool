@@ -37,6 +37,7 @@ class FakeIMAP:
         self.supports_uidplus = supports_uidplus
         self.move_returns_no = False
         self.search_returns_no = False
+        self.literal = None
         self.uidvalidity = 1
         self.uidvalidity_by_folder: dict[str, int] = {}
         self.untagged_responses: dict[str, list[bytes]] = {}
@@ -207,12 +208,26 @@ class FakeIMAP:
         return [m for m in self.messages if m.folder == key and not getattr(m, "deleted", False)]
 
     def _search(self, args):
-        criteria = " ".join(str(a) for a in args if a is not None)
+        criteria = " ".join(
+            (a.decode("utf-8") if isinstance(a, bytes) else str(a))
+            for a in args
+            if a is not None
+        )
         found = self._in_selected()
         upper = criteria.upper()
-        if upper.startswith("FROM "):
-            needle = criteria.split("FROM", 1)[1].strip().strip('"').lower()
-            found = [m for m in found if needle in m.from_header.lower()]
+        if "FROM" in upper:
+            if self.literal is not None:
+                needle = (
+                    self.literal.decode("utf-8")
+                    if isinstance(self.literal, bytes)
+                    else str(self.literal)
+                ).lower()
+                self.literal = None
+            elif "FROM " in upper:
+                needle = criteria.split("FROM", 1)[1].strip().strip('"').lower()
+            else:
+                needle = ""
+            found = [m for m in found if needle and needle in m.from_header.lower()]
         elif upper.startswith("UID "):
             spec = criteria.split("UID", 1)[1].strip()
             if ":" in spec:

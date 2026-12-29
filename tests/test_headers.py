@@ -41,6 +41,18 @@ def test_malformed_from_header_does_not_raise():
     assert addr_not == "(unknown sender)"
 
 
+def test_parse_header_bytes_stops_at_the_blank_line():
+    raw = (
+        b"From: Alice <alice@example.com>\r\n"
+        b"Subject: Hello\r\n"
+        b"\r\n"
+        b"From: Evil <evil@example.com>\r\n"
+    )
+    headers = parse_header_bytes(raw)
+    assert headers["from"] == "Alice <alice@example.com>"
+    assert headers["subject"] == "Hello"
+
+
 def test_raw_utf8_addresses_do_not_collapse_to_replacement_chars():
     jose = parse_header_bytes("From: José <josé@example.com>\r\nSubject: Olá\r\n".encode("utf-8"))
     josa = parse_header_bytes("From: Josá <josá@example.com>\r\nSubject: Olá\r\n".encode("utf-8"))

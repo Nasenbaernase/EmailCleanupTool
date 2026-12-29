@@ -529,6 +529,42 @@ def test_selection_only_refresh_keeps_pending_full_refresh(cache_path):
     controller.close()
 
 
+def test_folder_switch_clears_the_previous_sender_list(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 20, 2)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    assert app.sender_tree.get_children()
+    app.folder_var.set("Spam")
+    app._on_folder_changed()
+    assert app.sender_tree.get_children() == ()
+    assert app.message_tree.get_children() == ()
+    assert app._displayed_list_matches_folder() is False
+    root.destroy()
+    controller.close()
+
+
+def test_selection_mismatch_does_not_paint_stale_messages(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 30, 3)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    app.sender_tree.selection_set("sender00001@example.com")
+    model = app._compute_selection_model({**app._view_snapshot(), "generation": app._view_generation})
+    app.sender_tree.selection_set("sender00002@example.com")
+    app._painted_selection = ("sender00002@example.com",)
+    app._apply_view_model(model, background=True)
+    assert app.message_tree.get_children() == ()
+    assert app._selection_refresh_pending or app._view_refresh_running
+    _pump(root, 1.5, done=lambda: not app._view_refresh_running and bool(app.message_tree.get_children()))
+    for iid in app.message_tree.get_children():
+        assert "sender00002@example.com" in app.message_tree.item(iid, "values")[1]
+    root.destroy()
+    controller.close()
+
+
 def test_quick_filter_matches_unicode_case(controller):
     controller.backend = _FakeBackend()
     controller.folder = FolderId.INBOX

@@ -661,6 +661,7 @@ def test_garbled_cached_senders_are_dropped_on_upgrade(cache_path):
     )
     cache.close()
     raw = sqlite3.connect(cache_path)
+    raw.execute("PRAGMA user_version=0")
     raw.execute(
         "UPDATE messages SET sender_email=? WHERE msg_id='1'",
         ("jos\ufffd\ufffd@example.com",),
@@ -670,6 +671,65 @@ def test_garbled_cached_senders_are_dropped_on_upgrade(cache_path):
     upgraded = HeaderCache(cache_path)
     assert upgraded.count_messages("imap:user@example.com", "INBOX") == 0
     upgraded.close()
+
+
+def test_garbled_subject_is_kept_and_migration_runs_once(cache_path):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from email_cleanup_tool.cache import HeaderCache
+    from email_cleanup_tool.models import PageCursor, SpamMessage
+
+    cache = HeaderCache(cache_path)
+    cache.upsert_messages(
+        "imap:user@example.com",
+        "INBOX",
+        [
+            SpamMessage(
+                msg_id="1",
+                sender_email="ok@example.com",
+                display_name="Ok",
+                subject="caf\ufffd",
+                date=datetime(2026, 12, 20, tzinfo=timezone.utc),
+                size_bytes=10,
+            )
+        ],
+    )
+    cache.save_sync_state(
+        "imap:user@example.com",
+        "INBOX",
+        PageCursor(oldest_uid="1", newest_uid="1", complete=True),
+        complete=True,
+    )
+    cache.close()
+    again = HeaderCache(cache_path)
+    assert again.count_messages("imap:user@example.com", "INBOX") == 1
+    assert again.get_sync_state("imap:user@example.com", "INBOX").complete is True
+    again.close()
+
+
+def test_international_from_search_uses_utf8_literal():
+    fake = FakeIMAP([_imap_msg(1, "Jose <josé@example.com>")])
+    backend = _backend(fake)
+    found = backend.search_all_sender_ids(FolderId.SPAM, "josé@example.com")
+    assert found == ["1"]
+    backend.disconnect()
+
+
+def test_gmail_permanent_delete_checks_uidplus_before_move():
+    fake = FakeIMAP([_imap_msg(1, "A <a@example.com>")], supports_uidplus=False)
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.gmail.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    result = backend.delete_ids(FolderId.SPAM, ["1"], DeleteMode.PERMANENT)
+    assert result.deleted == 0
+    assert not any(cmd[0] == "UID" and cmd[1] in {"MOVE", "COPY"} for cmd in fake.commands)
+    assert any(m.uid == 1 and m.folder == "SPAM" for m in fake.messages)
+    backend.disconnect()
 
 
 def test_untrustworthy_sender_is_never_deleted(controller):

@@ -596,3 +596,36 @@ Result: **151 passed**. The suite includes a real Tk event loop.
 | GUI sender selection | 0.332 s |
 
 The previous longest GUI preload stall was 7.0 s. Preload SELECT count fell because later validity checks use STATUS.
+
+## Retest fixes before the next QA pass (2026-12-28)
+
+These fixes stay on PR #4. PR #3 was not modified. Refresh still loads older mail until the folder is fully indexed.
+
+### Findings and fixes
+
+1. **Garbled-row cleanup.** Dropping U+FFFD rows is a one-time `user_version` migration and only removes untrustworthy sender addresses. A bad MIME subject such as `caf\ufffd` no longer resets folder progress on every launch.
+2. **Reconcile cost.** Missing-mail checks use a sorted UID list and `bisect`, and the missing-id set is built once per window. Refresh reconciles only after the folder index is complete, with a 1 second budget.
+3. **Folder switch.** Changing folder clears the sender and message panes immediately. Delete refuses to run until the displayed list belongs to the current folder and account.
+4. **Selection mismatch.** A stale selection result clears the message pane and schedules a selection-only reload, not a full sender-tree rebuild.
+5. **Quick Filter counts.** If the message pane is not capped, the selected count is the number of rows already loaded. That avoids a second full-folder count for the same query.
+6. **Internationalized FROM search.** Non-ASCII sender searches use `UID SEARCH CHARSET UTF-8` with a literal. If the server cannot do that, the error tells the user to delete only the already loaded messages. Header parsing stops at the blank line that ends the headers.
+7. **Gmail permanent delete.** UIDPLUS is checked before any move to Trash.
+8. **Unknown senders.** Delete of `(unknown sender)` stays refused. The UI says so before the confirmation dialogs. Quoted local parts that contain spaces or commas are treated as unknown.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **157 passed**.
+
+500,000-message GUI timings after these fixes:
+
+| Step | Result |
+| --- | --- |
+| GUI `refresh_views()` | 0.626 s |
+| GUI Quick Filter | 0.989 s |
+| GUI background refresh | 0.977 s |
+
+The previous GUI Quick Filter measurement was 2.538 s.
