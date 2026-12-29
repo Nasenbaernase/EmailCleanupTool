@@ -339,15 +339,8 @@ class SpamCleanerApp:
         ):
             self._view_refresh_pending = True
             return
-        if not force and self._busy:
-            self._start_background_view_refresh(interactive=False)
-            return
-        started = time.monotonic()
-        self.refresh_views()
-        finished = time.monotonic()
-        self._last_refresh_duration = finished - started
-        self._last_view_refresh = finished
-        self._view_refresh_pending = False
+        # Heavy cache scans stay off the Tk thread, including after a load ends.
+        self._start_background_view_refresh(interactive=not self._busy)
 
     def _view_snapshot(self) -> dict:
         selected = set(self.sender_tree.selection())
@@ -468,7 +461,9 @@ class SpamCleanerApp:
                 self._view_refresh_pending = True
             return
         self._view_refresh_running = True
-        self._view_refresh_pending = False
+        # A sender-only reload must not drop a pending full sender-list refresh.
+        if not selection_only:
+            self._view_refresh_pending = False
         snapshot = self._view_snapshot()
         snapshot["generation"] = self._begin_view_generation()
         snapshot["selection_only"] = selection_only
@@ -548,25 +543,10 @@ class SpamCleanerApp:
             self.controller.sort_key = model["sort_key"]
         painted_senders = self._selected_sender_emails()
         if painted_senders != list(model.get("sender_emails") or []):
-            # Selection at paint time wins. Recompute messages for what is
-            # actually selected so the tree, messages, and status stay aligned.
-            messages = self.controller.cached_messages(
-                painted_senders or None,
-                query=model.get("query"),
-                folder=model.get("folder"),
-                order_column=model.get("message_sort_column"),
-                descending=model.get("message_sort_desc"),
-            )
-            true_count = self.controller.selected_message_count(
-                painted_senders or None, query=model.get("query")
-            )
-            status = self.controller.status_summary(
-                len(painted_senders),
-                true_count,
-                folder=model.get("folder"),
-            )
-            if true_count > len(messages):
-                status += f"  |  Showing first {len(messages)} of {true_count}"
+            # Selection at paint time wins. Reload messages off the Tk thread.
+            self._interactive_refresh_pending = True
+            messages = model["messages"]
+            status = model["status"]
         else:
             messages = model["messages"]
             status = model["status"]
@@ -702,7 +682,7 @@ class SpamCleanerApp:
     def _on_folder_changed(self) -> None:
         self.controller.folder = self._current_folder()
         self._begin_view_generation()
-        self.refresh_views()
+        self._start_background_view_refresh(interactive=True)
         if self.controller.backend and self.controller.indexed_count() == 0:
             self.load_more()
 
@@ -768,7 +748,11 @@ class SpamCleanerApp:
                         on_saved=saved,
                     )
                 # UIDVALIDITY is synced inside load_page before this check.
-                self.controller.reconcile_missing_messages(cancelled=self._cancel.is_set)
+                # A reconcile failure must not turn a successful load into an error.
+                self.controller.reconcile_missing_messages(
+                    cancelled=self._cancel.is_set,
+                    progress=self._progress,
+                )
 
         self._run_background(work, "Refreshed")
 
@@ -803,6 +787,7 @@ class SpamCleanerApp:
 
     # --------------------------------------------------------------- views
     def refresh_views(self) -> None:
+        """Paint the current cache. Interactive UI paths use the background refresh."""
         snapshot = self._view_snapshot()
         snapshot["generation"] = self._begin_view_generation()
         # Keep controller fields in sync for later selection/status actions.
@@ -841,8 +826,7 @@ class SpamCleanerApp:
             )
 
     def _reload_messages(self) -> None:
-        senders = self._selected_sender_emails()
-        self._paint_messages(self.controller.cached_messages(senders or None))
+        self._start_background_view_refresh(interactive=True, selection_only=True)
 
     def _on_sender_selected(self) -> None:
         current = tuple(self.sender_tree.selection())
