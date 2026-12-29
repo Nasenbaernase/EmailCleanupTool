@@ -297,13 +297,11 @@ class SpamCleanerApp:
 
     def _update_status(self) -> None:
         selected = self._selected_sender_emails()
-        selected_messages = 0
-        shown = 0
-        if selected:
-            selected_messages = self.controller.selected_message_count(selected)
-            shown = len(self.message_tree.get_children())
+        query = self.search_var.get()
+        selected_messages = self.controller.selected_message_count(selected or None, query=query)
+        shown = len(self.message_tree.get_children())
         summary = self.controller.status_summary(len(selected), selected_messages)
-        if selected and selected_messages > shown:
+        if selected_messages > shown:
             summary += f"  |  Showing first {shown} of {selected_messages}"
         self.status_var.set(summary)
 
@@ -392,13 +390,13 @@ class SpamCleanerApp:
             order_column=snapshot["message_sort_column"],
             descending=snapshot["message_sort_desc"],
         )
-        selected_messages = (
-            self.controller.selected_message_count(sender_emails) if sender_emails else 0
+        selected_messages = self.controller.selected_message_count(
+            sender_emails or None, query=snapshot["query"]
         )
         status = self.controller.status_summary(
             len(sender_emails), selected_messages, folder=folder
         )
-        if sender_emails and selected_messages > len(messages):
+        if selected_messages > len(messages):
             status += f"  |  Showing first {len(messages)} of {selected_messages}"
         return {
             "generation": snapshot["generation"],
@@ -425,7 +423,44 @@ class SpamCleanerApp:
             and bool(model.get("message_sort_desc")) == bool(self.controller.message_sort_desc)
         )
 
-    def _start_background_view_refresh(self, *, interactive: bool = False) -> None:
+    def _compute_selection_model(self, snapshot: dict) -> dict:
+        """Reload only the message pane and status for the current sender selection."""
+        folder = snapshot["folder"]
+        sender_emails = list(snapshot["sender_emails"])
+        messages = self.controller.cached_messages(
+            sender_emails or None,
+            query=snapshot["query"],
+            folder=folder,
+            order_column=snapshot["message_sort_column"],
+            descending=snapshot["message_sort_desc"],
+        )
+        selected_messages = self.controller.selected_message_count(
+            sender_emails or None, query=snapshot["query"]
+        )
+        status = self.controller.status_summary(
+            len(sender_emails), selected_messages, folder=folder
+        )
+        if selected_messages > len(messages):
+            status += f"  |  Showing first {len(messages)} of {selected_messages}"
+        return {
+            "generation": snapshot["generation"],
+            "selection_only": True,
+            "groups": None,
+            "total_count": 0,
+            "total_size": 0,
+            "messages": messages,
+            "sender_emails": sender_emails,
+            "status": status,
+            "query": snapshot["query"],
+            "sort_key": snapshot["sort_key"],
+            "folder": folder,
+            "message_sort_column": snapshot["message_sort_column"],
+            "message_sort_desc": snapshot["message_sort_desc"],
+        }
+
+    def _start_background_view_refresh(
+        self, *, interactive: bool = False, selection_only: bool = False
+    ) -> None:
         if self._view_refresh_running:
             if interactive:
                 self._interactive_refresh_pending = True
@@ -436,11 +471,15 @@ class SpamCleanerApp:
         self._view_refresh_pending = False
         snapshot = self._view_snapshot()
         snapshot["generation"] = self._begin_view_generation()
+        snapshot["selection_only"] = selection_only
         started = time.monotonic()
 
         def work() -> None:
             try:
-                model = self._compute_view_model(snapshot)
+                if snapshot.get("selection_only"):
+                    model = self._compute_selection_model(snapshot)
+                else:
+                    model = self._compute_view_model(snapshot)
                 model["started"] = started
                 self._ui_queue.put(("views", model))
             except Exception as exc:
@@ -468,41 +507,42 @@ class SpamCleanerApp:
         started = time.monotonic()
         # Keep the selection the user has now. A stale snapshot must never
         # change which senders Delete would act on.
-        current_selection = set(self.sender_tree.selection())
-        for item in self.sender_tree.get_children():
-            self.sender_tree.delete(item)
-        self.sender_tree.insert(
-            "",
-            "end",
-            iid=ALL_SENDERS_IID,
-            values=("All Senders", "", str(model["total_count"]), format_size_mb(model["total_size"]), ""),
-            tags=("all",),
-        )
-        for index, group in enumerate(model["groups"]):
-            tag = "even" if index % 2 else "odd"
+        if not model.get("selection_only"):
+            current_selection = set(self.sender_tree.selection())
+            for item in self.sender_tree.get_children():
+                self.sender_tree.delete(item)
             self.sender_tree.insert(
                 "",
                 "end",
-                iid=group.email,
-                values=(
-                    group.email,
-                    group.display_name,
-                    str(group.count),
-                    format_size_mb(group.size_bytes),
-                    format_display_date(group.latest_date),
-                ),
-                tags=(tag,),
+                iid=ALL_SENDERS_IID,
+                values=("All Senders", "", str(model["total_count"]), format_size_mb(model["total_size"]), ""),
+                tags=("all",),
             )
-        restore = [iid for iid in current_selection if self.sender_tree.exists(iid)]
-        self._suppress_sender_select = True
-        try:
-            if restore:
-                self.sender_tree.selection_set(restore)
-            elif self.sender_tree.exists(ALL_SENDERS_IID):
-                self.sender_tree.selection_set(ALL_SENDERS_IID)
-            self._painted_selection = tuple(self.sender_tree.selection())
-        finally:
-            self._suppress_sender_select = False
+            for index, group in enumerate(model["groups"] or []):
+                tag = "even" if index % 2 else "odd"
+                self.sender_tree.insert(
+                    "",
+                    "end",
+                    iid=group.email,
+                    values=(
+                        group.email,
+                        group.display_name,
+                        str(group.count),
+                        format_size_mb(group.size_bytes),
+                        format_display_date(group.latest_date),
+                    ),
+                    tags=(tag,),
+                )
+            restore = [iid for iid in current_selection if self.sender_tree.exists(iid)]
+            self._suppress_sender_select = True
+            try:
+                if restore:
+                    self.sender_tree.selection_set(restore)
+                elif self.sender_tree.exists(ALL_SENDERS_IID):
+                    self.sender_tree.selection_set(ALL_SENDERS_IID)
+                self._painted_selection = tuple(self.sender_tree.selection())
+            finally:
+                self._suppress_sender_select = False
         self.controller.query = model.get("query") or ""
         if model.get("sort_key") is not None:
             self.controller.sort_key = model["sort_key"]
@@ -517,15 +557,15 @@ class SpamCleanerApp:
                 order_column=model.get("message_sort_column"),
                 descending=model.get("message_sort_desc"),
             )
-            true_count = (
-                self.controller.selected_message_count(painted_senders) if painted_senders else 0
+            true_count = self.controller.selected_message_count(
+                painted_senders or None, query=model.get("query")
             )
             status = self.controller.status_summary(
                 len(painted_senders),
                 true_count,
                 folder=model.get("folder"),
             )
-            if painted_senders and true_count > len(messages):
+            if true_count > len(messages):
                 status += f"  |  Showing first {len(messages)} of {true_count}"
         else:
             messages = model["messages"]
@@ -694,7 +734,7 @@ class SpamCleanerApp:
 
     def _on_sort_changed(self) -> None:
         self.controller.sort_key = self._sort_key_from_label()
-        self.refresh_views()
+        self._start_background_view_refresh(interactive=True)
 
     def refresh_new_mail(self) -> None:
         """Load up to ``controller.page_size`` headers for the current folder."""
@@ -713,7 +753,6 @@ class SpamCleanerApp:
                 )
             else:
                 state = self.controller.sync_state()
-                self.controller.reconcile_missing_messages()
                 if state and state.complete:
                     self.controller.load_page(
                         refresh_new=True,
@@ -728,6 +767,8 @@ class SpamCleanerApp:
                         cancelled=self._cancel.is_set,
                         on_saved=saved,
                     )
+                # UIDVALIDITY is synced inside load_page before this check.
+                self.controller.reconcile_missing_messages(cancelled=self._cancel.is_set)
 
         self._run_background(work, "Refreshed")
 
@@ -810,7 +851,7 @@ class SpamCleanerApp:
             # restoring the same selection.
             return
         self._painted_selection = current
-        self._start_background_view_refresh(interactive=True)
+        self._start_background_view_refresh(interactive=True, selection_only=True)
 
     def _on_message_selected(self) -> None:
         selection = self.message_tree.selection()
