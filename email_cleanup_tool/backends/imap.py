@@ -6,6 +6,7 @@ import email
 import imaplib
 import re
 import threading
+from contextlib import contextmanager
 from email.message import Message
 from typing import Callable, Iterable, Optional, Sequence
 
@@ -269,7 +270,7 @@ def _with_connection_lock(method):
     """Serialize every use of the shared IMAP connection."""
 
     def wrapped(self, *args, **kwargs):
-        with self._conn_lock:
+        with self._hold_connection():
             return method(self, *args, **kwargs)
 
     wrapped.__name__ = method.__name__
@@ -322,7 +323,18 @@ class ImapBackend(SpamBackend):
         self._uidvalidity_checks: dict[str, str] = {}
         self._session_wanted = False
         self._conn_lock = threading.RLock()
+        self._connection_users = 0
         self._closing = False
+
+    @contextmanager
+    def _hold_connection(self):
+        self._conn_lock.acquire()
+        self._connection_users += 1
+        try:
+            yield
+        finally:
+            self._connection_users = max(0, self._connection_users - 1)
+            self._conn_lock.release()
 
     def is_gmail_host(self) -> bool:
         return self.host.lower() in GMAIL_HOSTS
@@ -337,6 +349,7 @@ class ImapBackend(SpamBackend):
 
     @_with_connection_lock
     def connect(self) -> None:
+        self._closing = False
         if not self.username:
             raise BackendError("Enter the IMAP username or email address.")
         if not self._password:
@@ -349,10 +362,10 @@ class ImapBackend(SpamBackend):
             self._load_capabilities()
             self._discover_folders()
         except BackendError:
-            self.disconnect()
+            self.disconnect(closing=False)
             raise
         except imaplib.IMAP4.error as exc:
-            self.disconnect()
+            self.disconnect(closing=False)
             hint = "Check the username and password."
             if self.is_gmail_host():
                 hint = (
@@ -361,10 +374,10 @@ class ImapBackend(SpamBackend):
                 )
             raise BackendError(f"Could not sign in over IMAP. {hint}") from exc
         except OSError as exc:
-            self.disconnect()
+            self.disconnect(closing=False)
             raise BackendError(f"Network error connecting to {self.host}:{self.port}.") from exc
         except Exception as exc:
-            self.disconnect()
+            self.disconnect(closing=False)
             raise BackendError(
                 "Could not sign in over IMAP. Confirm the host, security mode, and password."
             ) from exc
@@ -398,8 +411,9 @@ class ImapBackend(SpamBackend):
         if typ != "OK":
             raise BackendError("IMAP login failed. Check the username and password.")
 
-    def disconnect(self) -> None:
-        self._closing = True
+    def disconnect(self, closing: bool = True) -> None:
+        if closing:
+            self._closing = True
         acquired = self._conn_lock.acquire(timeout=0.5)
         client = self._imap
         if not acquired and client is not None:
@@ -409,9 +423,12 @@ class ImapBackend(SpamBackend):
                 pass
             acquired = self._conn_lock.acquire(timeout=2.0)
         try:
+            if acquired:
+                self._connection_users += 1
             self._disconnect_locked()
         finally:
             if acquired:
+                self._connection_users = max(0, self._connection_users - 1)
                 self._conn_lock.release()
 
     def _disconnect_locked(self) -> None:
@@ -448,6 +465,8 @@ class ImapBackend(SpamBackend):
 
     def _ensure_session(self) -> None:
         """Reconnect when the socket dropped. Subclasses refresh OAuth first."""
+        if self._closing:
+            raise BackendError("The mailbox connection is closing.")
         if self._imap is not None:
             return
         if not self._session_wanted:
@@ -455,6 +474,8 @@ class ImapBackend(SpamBackend):
         self._reconnect()
 
     def _reconnect(self) -> None:
+        if self._closing:
+            raise BackendError("The mailbox connection is closing.")
         mailbox = self._selected
         folders = dict(self._folder_names)
         trash = self._trash_name
@@ -500,10 +521,12 @@ class ImapBackend(SpamBackend):
         return any(needle in text for needle in needles)
 
     def _with_reconnect(self, action: Callable[[], object]):
+        if self._closing:
+            raise BackendError("The mailbox connection is closing.")
         try:
             return action()
         except Exception as exc:
-            if not self._is_disconnect_error(exc):
+            if self._closing or not self._is_disconnect_error(exc):
                 raise
             self._imap = None
             self._session_wanted = True
@@ -556,13 +579,14 @@ class ImapBackend(SpamBackend):
         self._trash_name = found["trash"]
 
     def folder_name(self, folder: FolderId) -> str:
-        with self._conn_lock:
+        with self._hold_connection():
             if folder not in self._folder_names:
                 self._discover_folders()
             return self._folder_names[folder]
 
     def connection_busy(self) -> bool:
-        return self._conn_lock.locked()
+        # RLock.locked() exists only on Python 3.14+. A user-count works on 3.10+.
+        return self._connection_users > 0
 
     def _select(self, mailbox: str) -> int:
         def _do_select():
@@ -1338,13 +1362,24 @@ class ImapBackend(SpamBackend):
             try:
                 if mode is DeleteMode.TRASH:
                     self._move_to_trash(mailbox, trash, batch)
+                    deleted_now = list(batch)
+                    moved_now: list[str] = []
+                    partial_error = ""
                 else:
-                    self._permanent_delete(mailbox, trash, batch)
-                result.deleted += len(batch)
-                result.deleted_ids.extend(batch)
+                    deleted_now, moved_now, partial_error = self._permanent_delete(
+                        mailbox, trash, batch
+                    )
+                result.deleted += len(deleted_now)
+                result.deleted_ids.extend(deleted_now)
+                if moved_now:
+                    result.moved_ids.extend(moved_now)
+                if partial_error:
+                    result.errors.append(partial_error)
+                    break
             except BackendError as exc:
-                if "moved to Trash but were not permanently deleted" in str(exc):
-                    result.moved_ids.extend(batch)
+                moved_now = list(getattr(exc, "moved_ids", None) or [])
+                if moved_now or "moved to Trash but were not permanently deleted" in str(exc):
+                    result.moved_ids.extend(moved_now or batch)
                     result.errors.append(str(exc))
                     break
                 if "UIDVALIDITY" in str(exc):
@@ -1434,7 +1469,9 @@ class ImapBackend(SpamBackend):
 
         self._with_reconnect(_do_move)
 
-    def _permanent_delete(self, mailbox: str, trash: str, uids: Sequence[str]) -> None:
+    def _permanent_delete(
+        self, mailbox: str, trash: str, uids: Sequence[str]
+    ) -> tuple[list[str], list[str], str]:
         if self.is_gmail_account():
             # Gmail IMAP: expunging a label folder often only archives the mail.
             # Move to Trash, then expunge from Trash so All Mail does not keep a copy.
@@ -1442,12 +1479,16 @@ class ImapBackend(SpamBackend):
                 raise BackendError(
                     "Gmail permanent delete needs UIDPLUS to expunge the messages from Trash."
                 )
-            gm_ids = self._gm_msgids(mailbox, uids)
-            if not gm_ids:
+            gm_by_uid = self._gm_msgids(mailbox, uids)
+            readable = [uid for uid in uids if uid in gm_by_uid]
+            if not readable:
                 raise BackendError("Could not read Gmail message ids, so permanent delete stopped.")
+            trash_uidnext = self._uidnext(trash)
+            if not trash_uidnext:
+                raise BackendError("Could not read Trash UIDNEXT, so permanent delete stopped.")
             moved = False
             try:
-                self._move_to_trash(mailbox, trash, uids)
+                self._move_to_trash(mailbox, trash, readable)
                 moved = True
                 self._select(trash)
                 trash_validity = self._uidvalidity.get(trash, "")
@@ -1455,18 +1496,34 @@ class ImapBackend(SpamBackend):
                     raise BackendError("Trash UIDVALIDITY could not be read.")
                 # Trash has its own UIDVALIDITY. Do not reuse the source folder's value.
                 self._uidvalidity_checks[trash] = trash_validity
-                trash_uids = self._trash_uids_for_gmids(trash, gm_ids)
-                if not trash_uids:
-                    raise BackendError("the moved messages could not be found in Trash.")
-                self._uid_store_deleted(trash, ",".join(trash_uids))
+                wanted = {gm_by_uid[uid]: uid for uid in readable}
+                matches = self._trash_uids_for_gmids(
+                    trash, list(wanted), min_uid=trash_uidnext
+                )
+                found_source = [wanted[gm_id] for _trash_uid, gm_id in matches if gm_id in wanted]
+                trash_uids = [trash_uid for trash_uid, gm_id in matches if gm_id in wanted]
+                if trash_uids:
+                    self._uid_store_deleted(trash, ",".join(trash_uids))
+                missing = [uid for uid in readable if uid not in found_source]
+                unread = [uid for uid in uids if uid not in gm_by_uid]
+                if missing or unread:
+                    return (
+                        found_source,
+                        missing,
+                        "Messages were moved to Trash but were not permanently deleted. "
+                        "Some remain in Trash."
+                        if missing
+                        else "Some messages were left in place because their Gmail ids could not be read.",
+                    )
             except Exception as exc:
                 if moved:
                     raise BackendError(
                         "Messages were moved to Trash but were not permanently deleted. "
-                        f"{exc}"
+                        f"{exc}",
+                        moved_ids=readable,
                     ) from exc
                 raise
-            return
+            return list(readable), [], ""
         if not self._has_capability("UIDPLUS"):
             raise BackendError(
                 "This server cannot expunge only the selected messages. "
@@ -1474,8 +1531,9 @@ class ImapBackend(SpamBackend):
             )
         self._select(mailbox)
         self._uid_store_deleted(mailbox, ",".join(uids))
+        return list(uids), [], ""
 
-    def _gm_msgids(self, mailbox: str, uids: Sequence[str]) -> list[str]:
+    def _gm_msgids(self, mailbox: str, uids: Sequence[str]) -> dict[str, str]:
         self._select(mailbox)
 
         def _do_fetch():
@@ -1492,29 +1550,33 @@ class ImapBackend(SpamBackend):
         except Exception as exc:
             if self._is_disconnect_error(exc):
                 raise
-            return []
+            return {}
         if not data:
-            return []
-        ids: list[str] = []
+            return {}
+        found: dict[str, str] = {}
         for item in data:
             blob = b""
             if isinstance(item, tuple):
                 blob = _as_bytes(item[0])
             elif isinstance(item, bytes):
                 blob = item
-            match = _MSGID_RE.search(blob)
-            if match:
-                ids.append(match.group(1).decode("ascii"))
-        return ids
+            uid_match = _UID_RE.search(blob)
+            gm_match = _MSGID_RE.search(blob)
+            if uid_match and gm_match:
+                found[uid_match.group(1).decode("ascii")] = gm_match.group(1).decode("ascii")
+        return found
 
-    def _trash_uids_for_gmids(self, trash: str, gm_ids: Sequence[str]) -> list[str]:
-        """Find Trash UIDs whose X-GM-MSGID exactly matches one of ``gm_ids``."""
+    def _trash_uids_for_gmids(
+        self, trash: str, gm_ids: Sequence[str], min_uid: int
+    ) -> list[tuple[str, str]]:
+        """Find Trash UIDs at or above ``min_uid`` whose X-GM-MSGID matches exactly."""
         wanted = {str(item) for item in gm_ids if str(item).isdigit()}
-        if not wanted:
+        if not wanted or min_uid < 1:
             return []
-        self._select(trash)
-        trash_uids = self._uid_search("UID 1:*")
-        matched: list[str] = []
+        if self._selected != trash:
+            self._select(trash)
+        trash_uids = [uid for uid in self._uid_search(f"UID {int(min_uid)}:*") if uid >= min_uid]
+        matched: list[tuple[str, str]] = []
         for start in range(0, len(trash_uids), FETCH_CHUNK):
             chunk = trash_uids[start : start + FETCH_CHUNK]
             if not chunk:
@@ -1522,7 +1584,8 @@ class ImapBackend(SpamBackend):
             uid_set = compact_uid_set(chunk)
 
             def _do_fetch(uid_set=uid_set):
-                self._select(trash)
+                if self._selected != trash:
+                    self._select(trash)
                 client = self._client()
                 typ, data = client.uid("FETCH", uid_set, "(UID X-GM-MSGID)")
                 if typ != "OK" or data is None:
@@ -1538,8 +1601,10 @@ class ImapBackend(SpamBackend):
                     blob = item
                 uid_match = _UID_RE.search(blob)
                 gm_match = _MSGID_RE.search(blob)
-                if uid_match and gm_match and gm_match.group(1).decode("ascii") in wanted:
-                    matched.append(uid_match.group(1).decode("ascii"))
+                if uid_match and gm_match:
+                    gm_id = gm_match.group(1).decode("ascii")
+                    if gm_id in wanted:
+                        matched.append((uid_match.group(1).decode("ascii"), gm_id))
         return matched
 
 

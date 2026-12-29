@@ -64,10 +64,11 @@ class GmailImapOAuthBackend(ImapBackend):
             self.email_address = self._email
 
     def connect(self) -> None:
-        with self._conn_lock:
+        with self._hold_connection():
             self._connect_locked()
 
     def _connect_locked(self) -> None:
+        self._closing = False
         if self._token_provider is None and not self.credentials_path and self._creds is None:
             raise BackendError(
                 "Choose a Desktop OAuth credentials.json file. "
@@ -84,10 +85,10 @@ class GmailImapOAuthBackend(ImapBackend):
             self._load_capabilities()
             self._discover_folders()
         except (BackendError, MissingOAuthDependencies):
-            self.disconnect()
+            self.disconnect(closing=False)
             raise
         except Exception as exc:
-            self.disconnect()
+            self.disconnect(closing=False)
             raise BackendError(
                 "Could not sign in to Gmail over IMAP with Google. "
                 f"{_safe_cause(exc)} "
@@ -130,6 +131,8 @@ class GmailImapOAuthBackend(ImapBackend):
         self._access_token = token
 
     def _ensure_session(self) -> None:
+        if self._closing:
+            raise BackendError("The mailbox connection is closing.")
         if (
             self._creds is not None
             and self._session_wanted

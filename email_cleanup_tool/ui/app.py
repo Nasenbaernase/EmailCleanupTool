@@ -587,6 +587,10 @@ class SpamCleanerApp:
         try:
             while True:
                 kind, payload = self._ui_queue.get_nowait()
+                if kind == "preview":
+                    cache_key, msg_id, body = payload
+                    self._apply_loaded_body(cache_key, msg_id, body)
+                    continue
                 if kind == "progress":
                     self.progress_var.set(payload)
                 elif kind == "done":
@@ -924,8 +928,10 @@ class SpamCleanerApp:
                 body = self.controller.get_message_body(msg_id, folder=folder, backend=backend)
             except Exception as exc:
                 body = f"Could not load this message. {exc}"
+                self._ui_queue.put(("preview", (cache_key, msg_id, body)))
+                return
             self._body_cache[cache_key] = body
-            self.root.after(0, lambda: self._apply_loaded_body(cache_key, msg_id, body))
+            self._ui_queue.put(("preview", (cache_key, msg_id, body)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1058,7 +1064,6 @@ class SpamCleanerApp:
         self._cancel.set()
         backend = self.controller.backend
         self.controller.backend = None
-        cache = self.controller.cache
         self.root.destroy()
 
         def closer() -> None:
@@ -1067,10 +1072,6 @@ class SpamCleanerApp:
                     backend.disconnect()
                 except Exception:
                     pass
-            try:
-                cache.close()
-            except Exception:
-                pass
 
         threading.Thread(target=closer, daemon=True).start()
 

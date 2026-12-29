@@ -14,6 +14,10 @@ CancelCallback = Callable[[], bool]
 class BackendError(Exception):
     """User-facing backend failure. Never include passwords or tokens."""
 
+    def __init__(self, message: str = "", moved_ids: Optional[Sequence[str]] = None) -> None:
+        super().__init__(message)
+        self.moved_ids = [str(item) for item in (moved_ids or [])]
+
 
 class MissingOAuthDependencies(BackendError):
     """Raised when optional Google API packages are not installed."""
