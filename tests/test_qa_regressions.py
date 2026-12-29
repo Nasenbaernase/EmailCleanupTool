@@ -979,6 +979,135 @@ def test_reconcile_covers_more_than_two_thousand_uids_in_one_refresh(controller)
     backend.disconnect()
 
 
+def test_connection_busy_works_without_rlock_locked():
+    fake = FakeIMAP([_imap_msg(1, "S <s@example.com>")])
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.example.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    assert backend.connection_busy() is False
+    with backend._hold_connection():
+        assert backend.connection_busy() is True
+    assert backend.connection_busy() is False
+    backend.disconnect()
+
+
+def test_trash_lookup_starts_at_recorded_uidnext_and_keeps_trash_selected():
+    trash = [
+        FakeImapMessage(
+            uid,
+            "Old <old@example.com>",
+            f"Trash {uid}",
+            "Sat, 20 Dec 2026 10:00:00 +0000",
+            100,
+            "old",
+            8000 + uid,
+            "TRASH",
+        )
+        for uid in range(10, 40)
+    ]
+    fake = FakeIMAP([_imap_msg(1, "S <s@example.com>")] + trash)
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.gmail.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    before = len(fake.commands)
+    result = backend.delete_ids(FolderId.SPAM, ["1"], DeleteMode.PERMANENT)
+    assert result.deleted == 1
+    commands = fake.commands[before:]
+    status_trash = [cmd for cmd in commands if cmd[0] == "STATUS" and "Trash" in str(cmd[1])]
+    assert status_trash
+    searches = [cmd for cmd in commands if cmd[0] == "UID" and cmd[1] == "SEARCH"]
+    assert any("UID 40:*" in str(cmd[2]) for cmd in searches)
+    assert not any("UID 1:*" in str(cmd[2]) for cmd in searches)
+    fetched_old = []
+    for cmd in commands:
+        if cmd[0] == "UID" and cmd[1] == "FETCH":
+            fetched_old.extend(uid for uid in range(10, 40) if str(uid) in str(cmd[2][0]).split(","))
+    assert fetched_old == []
+    trash_selects = [cmd for cmd in commands if cmd[0] == "SELECT" and "Trash" in str(cmd[1])]
+    # One select for the bounded lookup, then one more for UID STORE/EXPUNGE.
+    assert len(trash_selects) == 2
+    fetch_indexes = [i for i, cmd in enumerate(commands) if cmd[0] == "UID" and cmd[1] == "FETCH" and cmd[2][0] == "40"]
+    assert fetch_indexes
+    between = commands[fetch_indexes[0] - 1 : fetch_indexes[0] + 1]
+    assert not any(cmd[0] == "SELECT" for cmd in between)
+    backend.disconnect()
+
+
+def test_partial_gm_ids_do_not_move_unread_messages():
+    fake = FakeIMAP(
+        [_imap_msg(1, "S <s@example.com>"), _imap_msg(2, "S <s@example.com>")]
+    )
+    fake.omit_gm_msgid = {2}
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.gmail.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    result = backend.delete_ids(FolderId.SPAM, ["1", "2"], DeleteMode.PERMANENT)
+    assert result.deleted == 1
+    assert result.deleted_ids == ["1"]
+    assert any(m.uid == 2 and m.folder == "SPAM" for m in fake.messages)
+    assert not any(m.folder == "TRASH" and m.gm_msgid == 1002 for m in fake.messages)
+    backend.disconnect()
+
+
+def test_partial_trash_match_reports_messages_remaining_in_trash():
+    fake = FakeIMAP([_imap_msg(1, "S <s@example.com>"), _imap_msg(2, "S <s@example.com>")])
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.gmail.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    original = backend._move_to_trash
+
+    def move_then_hide(mailbox, trash, uids):
+        original(mailbox, trash, uids)
+        for message in fake.messages:
+            if message.folder == "TRASH" and message.gm_msgid == 1002:
+                message.gm_msgid = 1
+
+    backend._move_to_trash = move_then_hide  # type: ignore[method-assign]
+    result = backend.delete_ids(FolderId.SPAM, ["1", "2"], DeleteMode.PERMANENT)
+    assert result.deleted == 1
+    assert result.deleted_ids == ["1"]
+    assert result.moved_ids == ["2"]
+    assert any("remain in Trash" in err for err in result.errors)
+    backend.disconnect()
+
+
+def test_failed_connect_does_not_permanently_disable_the_backend():
+    fake = FakeIMAP([_imap_msg(1, "S <s@example.com>")])
+    fake.fail_login = True
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.example.com",
+        imap_factory=lambda: fake,
+    )
+    with pytest.raises(Exception):
+        backend.connect()
+    assert backend._closing is False
+    fake.fail_login = False
+    backend.connect()
+    assert backend.is_connected()
+    backend.disconnect()
+    assert backend._closing is True
+    with pytest.raises(Exception):
+        backend._reconnect()
+
+
 def test_token_write_does_not_leave_world_readable_temp(tmp_path):
     from email_cleanup_tool.oauth import _write_token
 

@@ -43,6 +43,7 @@ class FakeIMAP:
         self.untagged_responses: dict[str, list[bytes]] = {}
         self.starttls_called = False
         self.fail_authenticate = False
+        self.omit_gm_msgid: set[int] = set()
         self.drop_after_commands: Optional[int] = None
         self._command_count = 0
         self.authenticated_as = ""
@@ -291,9 +292,10 @@ class FakeIMAP:
                     f"Date: {message.date}\r\n"
                     f"\r\n"
                 ).encode("utf-8")
+                gm = "" if message.uid in self.omit_gm_msgid else f"X-GM-MSGID {message.gm_msgid} "
                 meta = (
                     f"{message.uid} (UID {message.uid} RFC822.SIZE {message.size} "
-                    f"X-GM-MSGID {message.gm_msgid} BODY[HEADER.FIELDS (FROM SUBJECT DATE)] "
+                    f"{gm}BODY[HEADER.FIELDS (FROM SUBJECT DATE)] "
                     f"{{{len(headers)}}}"
                 ).encode("ascii")
                 data.append((meta, headers))

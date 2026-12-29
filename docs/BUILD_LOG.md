@@ -690,4 +690,25 @@ Result: **171 passed**.
 | GUI `refresh_views()` | 0.635 s |
 | GUI Quick Filter | 0.920 s |
 
+## Preview busy check and bounded Trash lookup (2026-12-28)
+
+Review of `33d1ecf` found a Python 3.10-3.13 crash and a Trash lookup that scanned the whole folder. These fixes stay on PR #4. PR #3 was not modified. Refresh still loads older mail until the folder is fully indexed.
+
+### Findings and fixes
+
+1. **Preview busy check.** `connection_busy` no longer calls `RLock.locked()`, which is missing on Python 3.10-3.13. It uses a connection user count instead. Clicking a message on a real IMAP backend no longer crashes.
+2. **Trash lookup.** Permanent delete records Trash UIDNEXT before the move, then looks only at Trash UIDs at or above that value and matches exact X-GM-MSGID. Trash stays selected across FETCH chunks unless a reconnect happened. If some moved messages are not found, the result says some remain in Trash. Messages whose Gmail ids could not be read are not moved.
+3. **Preview errors.** Error text is shown and is not stored in `_body_cache`.
+4. **Shutdown flag.** `_closing` stops reconnects. A failed connect closes the socket without leaving the backend permanently disabled.
+5. **Cache close.** Closing the window disconnects the backend and leaves the SQLite cache for WAL cleanup instead of closing it from a daemon thread while workers may still run.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Python 3.12.3, where `RLock.locked()` is unavailable. Result: **176 passed**.
+
+
 

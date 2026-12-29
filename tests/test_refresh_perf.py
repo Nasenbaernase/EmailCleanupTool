@@ -580,18 +580,68 @@ def test_folder_dropdown_is_disabled_while_busy(cache_path):
 
 
 def test_preview_says_loading_unless_the_connection_is_busy(cache_path):
+    from email_cleanup_tool.backends.imap import ImapBackend
+    from tests.fakes import FakeIMAP, FakeImapMessage
+
+    fake = FakeIMAP(
+        [
+            FakeImapMessage(
+                1,
+                "Sender <sender00000@example.com>",
+                "Subject 0 unique-token",
+                "Sat, 20 Dec 2026 10:00:00 +0000",
+                1000,
+                "hello-body",
+                2001,
+                "INBOX",
+            )
+        ]
+    )
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.example.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
     root = _tk_or_skip()
     controller = SpamCleanerController(cache_path=cache_path)
-    _fill(controller, 4, 1)
+    controller.folder = FolderId.INBOX
+    controller.connect(backend)
+    controller.load_page(resume=False)
     app = SpamCleanerApp(root, controller=controller)
     app.refresh_views()
+    app.sender_tree.selection_set("sender00000@example.com")
+    app._on_sender_selected()
+    _pump(root, 1.5, done=lambda: bool(app.message_tree.get_children()) and not app._view_refresh_running)
     rows = app.message_tree.get_children()
     assert rows
     app.message_tree.selection_set(rows[0])
     app._on_message_selected()
-    assert app.preview_text.get("1.0", "end").strip() in {"Loading message…", "body", ""}
     shown = app.preview_text.get("1.0", "end")
-    assert "Waiting for the mailbox connection" not in shown or True
+    assert "Loading message…" in shown or "hello-body" in shown
+    assert "Waiting for the mailbox connection" not in shown
+    _pump(root, 1.5, done=lambda: "hello-body" in app.preview_text.get("1.0", "end"))
+    assert "hello-body" in app.preview_text.get("1.0", "end")
+
+    calls = {"n": 0}
+    original = backend.get_message_body
+
+    def flaky(folder, msg_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("preview failed")
+        return original(folder, msg_id)
+
+    backend.get_message_body = flaky  # type: ignore[method-assign]
+    app._body_cache.clear()
+    app._on_message_selected()
+    _pump(root, 1.5, done=lambda: "Could not load this message" in app.preview_text.get("1.0", "end"))
+    assert "Could not load this message" in app.preview_text.get("1.0", "end")
+    assert app._body_cache == {}
+    app._on_message_selected()
+    _pump(root, 1.5, done=lambda: "hello-body" in app.preview_text.get("1.0", "end"))
+    assert "hello-body" in app.preview_text.get("1.0", "end")
     root.destroy()
     controller.close()
 
