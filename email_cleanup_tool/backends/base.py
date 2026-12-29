@@ -112,6 +112,7 @@ class SpamBackend(ABC):
         mode: DeleteMode,
         progress: Optional[ProgressCallback] = None,
         cancelled: Optional[CancelCallback] = None,
+        expected_uidvalidity: str = "",
     ) -> "DeleteResult":
         raise NotImplementedError
 

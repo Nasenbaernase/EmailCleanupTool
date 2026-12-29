@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 from urllib.error import HTTPError, URLError
@@ -51,8 +52,9 @@ def granted_scopes(creds: Any) -> set[str]:
 
 def scopes_satisfied(creds: Any, required: Sequence[str]) -> bool:
     granted = granted_scopes(creds)
-    # A token with no recorded scopes cannot prove it has IMAP access.
-    # Fail closed and ask the user to sign in again.
+    # A real google-auth Credentials object loaded from token-imap.json reports
+    # the scopes saved at sign-in, so a normal restart does not ask again.
+    # An object with no recorded scopes cannot prove IMAP access, so fail closed.
     if not granted:
         return False
     if SCOPE_FULL in granted and SCOPE_FULL in set(required):
@@ -258,21 +260,38 @@ def _write_token(token_file: Path, creds: Any) -> None:
     """Write the token atomically with owner-only permissions where the OS allows."""
     token_file.parent.mkdir(parents=True, exist_ok=True)
     payload = creds.to_json()
-    tmp_path = token_file.with_name(token_file.name + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(str(tmp_path), flags, 0o600)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=token_file.name + ".",
+        suffix=".tmp",
+        dir=str(token_file.parent),
+    )
     try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-    except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
-    os.replace(str(tmp_path), str(token_file))
+        os.replace(tmp_name, str(token_file))
+        tmp_name = ""
+        legacy_tmp = token_file.with_name(token_file.name + ".tmp")
+        if legacy_tmp.exists():
+            try:
+                legacy_tmp.unlink()
+            except OSError:
+                pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
     try:
         os.chmod(token_file, 0o600)
     except OSError:

@@ -239,6 +239,21 @@ class DemoBackend(SpamBackend):
         present = {message.msg_id for message in self._folders[folder]}
         return {str(msg_id) for msg_id in msg_ids if str(msg_id) in present}
 
+    def fetch_headers_for_uids(self, folder: FolderId, msg_ids: Sequence[str]) -> list[SpamMessage]:
+        self._require()
+        wanted = {str(msg_id) for msg_id in msg_ids}
+        return [message for message in self._folders[folder] if message.msg_id in wanted]
+
+    def search_uids_in_range(self, folder: FolderId, low: int, high: int) -> set[int]:
+        self._require()
+        found: set[int] = set()
+        for message in self._folders[folder]:
+            if str(message.msg_id).isdigit():
+                uid = int(message.msg_id)
+                if int(low) <= uid <= int(high):
+                    found.add(uid)
+        return found
+
     def search_sender_ids(
         self,
         folder: FolderId,
@@ -268,8 +283,14 @@ class DemoBackend(SpamBackend):
         mode: DeleteMode,
         progress: Optional[ProgressCallback] = None,
         cancelled: Optional[CancelCallback] = None,
+        expected_uidvalidity: str = "",
     ) -> DeleteResult:
         self._require()
+        if expected_uidvalidity and expected_uidvalidity != self.folder_uidvalidity(folder):
+            raise RuntimeError(
+                "The folder's UIDVALIDITY changed or could not be verified. "
+                "Refresh the folder before deleting so stale message ids are not used."
+            )
         wanted = list(dict.fromkeys(msg_ids))
         result = DeleteResult(requested=len(wanted))
         remaining: list[SpamMessage] = []

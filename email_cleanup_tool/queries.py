@@ -21,8 +21,15 @@ IMAP_UID_SEARCH_SPAN_MAX = 20000
 
 
 def imap_quote(value: str) -> str:
-    """Quote an IMAP string and escape backslash and double-quote."""
-    escaped = (value or "").replace("\\", "\\\\").replace('"', '\\"')
+    """Quote an IMAP string and escape backslash and double-quote.
+
+    Control characters, including CR and LF, are rejected so a search string
+    cannot break out of the quoted atom.
+    """
+    text = value or ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("IMAP search text cannot contain control characters.")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
 
