@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 from .backends.base import SpamBackend
 from .cache import HeaderCache
 from .grouping import sort_senders
-from .headers import format_size_mb
+from .headers import format_size_mb, is_untrustworthy_address
 from .models import (
     DEFAULT_PAGE_SIZE,
     MESSAGE_LIST_LIMIT,
@@ -26,6 +27,23 @@ from .paths import default_cache_path
 
 ProgressFn = Callable[[str, int, Optional[int]], None]
 CancelFn = Callable[[], bool]
+
+
+def _spread_sample(ids: Sequence[str], count: int) -> list[str]:
+    """Pick samples across the full UID range, not only the lowest UIDs."""
+    if len(ids) <= count:
+        return list(ids)
+    if count <= 1:
+        return [ids[0]]
+    last = len(ids) - 1
+    picked: list[str] = []
+    seen: set[str] = set()
+    for index in range(count):
+        item = ids[round(index * last / (count - 1))]
+        if item not in seen:
+            picked.append(item)
+            seen.add(item)
+    return picked
 
 
 class SpamCleanerController:
@@ -197,7 +215,7 @@ class SpamCleanerController:
         )
         if not ids:
             return True
-        sample = ids[: min(20, len(ids))]
+        sample = _spread_sample(ids, 20)
         try:
             fetched = fetcher(self.folder, sample)
         except Exception as exc:
@@ -207,10 +225,15 @@ class SpamCleanerController:
             ) from exc
         by_id = {item.msg_id: item for item in fetched}
         cached = self.cache.messages_by_ids(self.account_key, self.folder.value, sample)
+        matched = 0
+        missing = 0
         for msg_id in sample:
             local = cached.get(msg_id)
             remote = by_id.get(msg_id)
-            if local is None or remote is None:
+            if remote is None:
+                missing += 1
+                continue
+            if local is None:
                 return False
             if (
                 local.sender_email != remote.sender_email
@@ -220,7 +243,12 @@ class SpamCleanerController:
                 return False
             if local.date and remote.date and abs(local.timestamp - remote.timestamp) > 1:
                 return False
-        return True
+            matched += 1
+        if matched == 0:
+            return False
+        # A few messages deleted elsewhere can be reconciled later. Reset only
+        # when too little of the sample can still be verified.
+        return missing <= max(1, len(sample) // 4)
 
     def _require_matching_uidvalidity(self, backend: SpamBackend) -> None:
         live = self._backend_uidvalidity(backend)
@@ -266,14 +294,16 @@ class SpamCleanerController:
 
     def reconcile_missing_messages(
         self,
-        limit: int = 2000,
+        limit: int = 20000,
         cancelled: Optional[CancelFn] = None,
+        time_budget_s: float = 8.0,
+        progress: Optional[ProgressFn] = None,
     ) -> int:
         """Remove cached ids the server confirms are gone.
 
-        Each call checks the next bounded UID range and rotates across the
-        whole folder on later refreshes. Errors, unreadable replies, and
-        cancellation prune nothing.
+        Bounded UID SEARCH windows walk the folder, with a time budget so one
+        Refresh can cover a large mailbox. Errors, unreadable replies, and
+        cancellation prune nothing and do not fail the surrounding refresh.
         """
         backend = self.backend
         searcher = getattr(backend, "search_uids_in_range", None)
@@ -281,35 +311,57 @@ class SpamCleanerController:
             return 0
         if cancelled and cancelled():
             return 0
-        self._sync_uidvalidity(backend)
+        try:
+            self._sync_uidvalidity(backend)
+        except Exception:
+            if progress:
+                progress("Could not check for messages deleted elsewhere.", 0, None)
+            return 0
         ids = sorted(
             (item for item in self.cache.known_ids(self.account_key, self.folder.value) if str(item).isdigit()),
             key=lambda item: int(item),
         )
         if not ids:
             return 0
-        after = self.cache.reconcile_after_uid(self.account_key, self.folder.value)
-        window = [item for item in ids if int(item) > after][: max(1, int(limit))]
-        if not window:
-            window = ids[: max(1, int(limit))]
-        if cancelled and cancelled():
-            return 0
-        low, high = int(window[0]), int(window[-1])
-        try:
-            found = searcher(self.folder, low, high)
-        except Exception as exc:
-            raise RuntimeError(
-                "Could not check which cached messages still exist on the server. "
-                "No local rows were removed."
-            ) from exc
-        if cancelled and cancelled():
-            return 0
-        found_ids = {str(uid) for uid in found}
-        missing = [item for item in window if item not in found_ids]
+        deadline = time.monotonic() + max(0.0, float(time_budget_s))
         removed = 0
-        if missing:
-            removed = self.cache.delete_messages(self.account_key, self.folder.value, missing)
-        self.cache.set_reconcile_after_uid(self.account_key, self.folder.value, high)
+        checked = 0
+        window_size = max(1, int(limit))
+        start_after = self.cache.reconcile_after_uid(self.account_key, self.folder.value)
+        wrapped = False
+        while time.monotonic() < deadline:
+            if cancelled and cancelled():
+                return removed
+            after = self.cache.reconcile_after_uid(self.account_key, self.folder.value)
+            window = [item for item in ids if int(item) > after][:window_size]
+            if not window:
+                if wrapped or after == 0:
+                    break
+                self.cache.set_reconcile_after_uid(self.account_key, self.folder.value, 0)
+                wrapped = True
+                continue
+            low, high = int(window[0]), int(window[-1])
+            try:
+                found = searcher(self.folder, low, high)
+            except Exception:
+                if progress:
+                    progress("Could not check for messages deleted elsewhere.", 0, None)
+                return removed
+            if cancelled and cancelled():
+                return removed
+            found_ids = {str(uid) for uid in found}
+            missing = [item for item in window if item not in found_ids]
+            if missing:
+                removed += self.cache.delete_messages(self.account_key, self.folder.value, missing)
+                ids = [item for item in ids if item not in set(missing)]
+            self.cache.set_reconcile_after_uid(self.account_key, self.folder.value, high)
+            checked += len(window)
+            if progress:
+                progress(f"Checked {checked} cached messages for deletions elsewhere...", checked, len(ids))
+            if wrapped and high >= start_after:
+                break
+            if not wrapped and high >= int(ids[-1]):
+                break
         return removed
 
     def selected_message_count(
@@ -342,6 +394,10 @@ class SpamCleanerController:
         state = self.cache.get_sync_state(self.account_key, self.folder.value)
         newer_than = None
         cursor: Optional[PageCursor] = None
+        if refresh_new and not state.cursor.oldest_uid:
+            # A UIDVALIDITY reset emptied the folder cache. Load it as a fresh page.
+            refresh_new = False
+            resume = False
         if refresh_new:
             newer_than = state.cursor.newest_uid
             cursor = state.cursor
@@ -512,16 +568,27 @@ class SpamCleanerController:
         progress: Optional[ProgressFn] = None,
         cancelled: Optional[CancelFn] = None,
     ) -> list[str]:
+        if any(is_untrustworthy_address(email) for email in sender_emails):
+            raise RuntimeError(
+                "One selected sender address could not be read reliably, so nothing was deleted."
+            )
         if scope is DeleteScope.LOADED:
             return self.loaded_ids_for_senders(sender_emails)
         backend = self._require_backend()
         self._require_matching_uidvalidity(backend)
+        clearer = getattr(backend, "clear_sender_uid_cache", None)
+        if callable(clearer):
+            clearer()
         ids: list[str] = []
-        for email in sender_emails:
-            found = backend.search_all_sender_ids(
-                self.folder, email, cancelled=cancelled, progress=progress
-            )
-            ids.extend(found)
+        try:
+            for email in sender_emails:
+                found = backend.search_all_sender_ids(
+                    self.folder, email, cancelled=cancelled, progress=progress
+                )
+                ids.extend(found)
+        finally:
+            if callable(clearer):
+                clearer()
         return list(dict.fromkeys(ids))
 
     def delete_messages(

@@ -9,7 +9,9 @@ from email.message import Message
 from typing import Callable, Iterable, Optional, Sequence
 
 from ..headers import (
+    decode_header_bytes,
     decode_mime_header,
+    is_untrustworthy_address,
     normalize_email,
     parse_date_header,
     parse_from_header,
@@ -198,12 +200,24 @@ def compact_uid_set(uids: Sequence[int] | Iterable[int]) -> str:
 
 
 def parse_header_bytes(header_bytes: bytes) -> dict[str, str]:
-    parsed = email.message_from_bytes(header_bytes or b"")
-    return {
-        "from": parsed.get("From", "") or "",
-        "subject": parsed.get("Subject", "") or "",
-        "date": parsed.get("Date", "") or "",
-    }
+    """Parse From/Subject/Date from raw header bytes without U+FFFD folding."""
+    text = decode_header_bytes(header_bytes or b"")
+    unfolded = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines: list[str] = []
+    for line in unfolded.split("\n"):
+        if line[:1] in {" ", "\t"} and lines:
+            lines[-1] += " " + line.strip()
+        else:
+            lines.append(line)
+    found = {"from": "", "subject": "", "date": ""}
+    for line in lines:
+        if ":" not in line:
+            continue
+        name, _, value = line.partition(":")
+        key = name.strip().lower()
+        if key in found and not found[key]:
+            found[key] = value.strip()
+    return found
 
 
 def discover_special_folders(
@@ -554,11 +568,44 @@ class ImapBackend(SpamBackend):
                     return match.group(1)
         return ""
 
-    def folder_uidvalidity(self, folder: FolderId) -> str:
-        mailbox = self.folder_name(folder)
-        # Always re-select so a UIDVALIDITY change is visible before delete.
+    def _status_uidvalidity(self, mailbox: str) -> str:
+        client = self._client()
+        status = getattr(client, "status", None)
+        if not callable(status):
+            return ""
+        quoted = f'"{mailbox}"' if " " in mailbox or "/" in mailbox or "." in mailbox else mailbox
+        try:
+            typ, data = status(quoted, "(UIDVALIDITY)")
+        except Exception:
+            return ""
+        if typ != "OK" or not data or not data[0]:
+            return ""
+        raw = data[0]
+        text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+        match = re.search(r"UIDVALIDITY\s+(\d+)", text, re.IGNORECASE)
+        return match.group(1) if match else ""
+
+    def _uidvalidity_now(self, mailbox: str) -> str:
+        """Read UIDVALIDITY without an extra SELECT when the folder is already open."""
+        if self._selected == mailbox:
+            live = self._status_uidvalidity(mailbox)
+            if live:
+                self._uidvalidity[mailbox] = live
+                expected = self._uidvalidity_checks.get(mailbox, "")
+                if expected:
+                    self._assert_uidvalidity(mailbox, expected)
+                return live
         self._select(mailbox)
         return self._uidvalidity.get(mailbox, "")
+
+    def folder_uidvalidity(self, folder: FolderId) -> str:
+        mailbox = self.folder_name(folder)
+        # STATUS is enough when this folder is already selected. Otherwise SELECT
+        # so a UIDVALIDITY change is visible before delete.
+        return self._uidvalidity_now(mailbox)
+
+    def clear_sender_uid_cache(self) -> None:
+        self._sender_uid_cache.clear()
 
     def fetch_headers_for_uids(self, folder: FolderId, msg_ids: Sequence[str]) -> list[SpamMessage]:
         """Fetch From/Subject/Date/size for specific UIDs. Raises on failure."""
@@ -569,8 +616,8 @@ class ImapBackend(SpamBackend):
         messages: list[SpamMessage] = []
         for start in range(0, len(uids), FETCH_CHUNK):
             messages.extend(self._fetch_headers(uids[start : start + FETCH_CHUNK]))
-        self._select(mailbox)
-        if started and self._uidvalidity.get(mailbox, "") != started:
+        live = self._uidvalidity_now(mailbox)
+        if started and live != started:
             raise BackendError(
                 "The folder's UIDVALIDITY changed while checking cached headers."
             )
@@ -605,8 +652,8 @@ class ImapBackend(SpamBackend):
             return found
 
         found = set(self._with_reconnect(_do_search) or [])
-        self._select(mailbox)
-        if started and self._uidvalidity.get(mailbox, "") != started:
+        live = self._uidvalidity_now(mailbox)
+        if started and live != started:
             raise BackendError(
                 "The folder's UIDVALIDITY changed during the missing-mail check."
             )
@@ -647,11 +694,21 @@ class ImapBackend(SpamBackend):
         def _do_search():
             client = self._client()
             typ, data = client.uid("SEARCH", None, criteria)
-            if typ != "OK" or not data or data[0] is None:
+            if typ != "OK" or data is None:
+                raise BackendError("IMAP UID SEARCH failed.")
+            if not data or data[0] is None:
                 return []
             raw = data[0]
-            text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
-            return [int(token) for token in text.split() if token.isdigit()]
+            try:
+                text = raw.decode("ascii") if isinstance(raw, bytes) else str(raw)
+            except UnicodeDecodeError as exc:
+                raise BackendError("IMAP UID SEARCH returned an unreadable response.") from exc
+            found: list[int] = []
+            for token in text.split():
+                if not token.isdigit():
+                    raise BackendError("IMAP UID SEARCH returned an unreadable response.")
+                found.append(int(token))
+            return found
 
         return list(self._with_reconnect(_do_search) or [])
 
@@ -949,8 +1006,8 @@ class ImapBackend(SpamBackend):
         else:
             next_oldest = cursor.oldest_uid if cursor else None
 
-        self._select(mailbox)
-        if started_validity and self._uidvalidity.get(mailbox, "") != started_validity:
+        live_validity = self._uidvalidity_now(mailbox)
+        if started_validity and live_validity != started_validity:
             raise BackendError(
                 "The folder's UIDVALIDITY changed during loading. Refresh and try again."
             )
@@ -1031,12 +1088,13 @@ class ImapBackend(SpamBackend):
             headers = parse_header_bytes(header_bytes)
             display, sender = parse_from_header(headers["from"])
             date_val, date_raw = parse_date_header(headers["date"])
+            subject = decode_mime_header(headers["subject"])
             messages.append(
                 SpamMessage(
                     msg_id=uid,
                     sender_email=sender,
                     display_name=display,
-                    subject=decode_mime_header(headers["subject"]),
+                    subject=subject,
                     date=date_val,
                     date_raw=date_raw,
                     from_raw=headers["from"],
@@ -1083,8 +1141,8 @@ class ImapBackend(SpamBackend):
             cached.sort(reverse=True)
             if complete_scan:
                 self._sender_uid_cache[cache_key] = list(cached)
-        self._select(mailbox)
-        if started_validity and self._uidvalidity.get(mailbox, "") != started_validity:
+        live_validity = self._uidvalidity_now(mailbox)
+        if started_validity and live_validity != started_validity:
             raise BackendError(
                 "The folder's UIDVALIDITY changed during sender search. Refresh and try again."
             )
@@ -1121,7 +1179,12 @@ class ImapBackend(SpamBackend):
                 if item is None:
                     continue
                 parsed = normalize_email(item.sender_email)
-                if parsed and parsed == wanted and parsed != "(unknown sender)":
+                if (
+                    parsed
+                    and parsed == wanted
+                    and not is_untrustworthy_address(parsed)
+                    and not is_untrustworthy_address(wanted)
+                ):
                     matched.append(int(uid))
         return matched, True
 
@@ -1256,6 +1319,12 @@ class ImapBackend(SpamBackend):
                 except Exception as exc:
                     if self._is_disconnect_error(exc):
                         raise
+            # COPY is safe only when the source can later expunge just these UIDs.
+            if not self._has_capability("UIDPLUS"):
+                raise BackendError(
+                    "This server cannot finish a move to Trash without UIDPLUS. "
+                    "No messages were copied."
+                )
             if not trash:
                 raise BackendError(
                     "No Trash folder was found. Set the Trash folder in Connect / Account."
@@ -1290,6 +1359,11 @@ class ImapBackend(SpamBackend):
                 )
             self._uid_store_deleted(",".join(trash_uids))
             return
+        if not self._has_capability("UIDPLUS"):
+            raise BackendError(
+                "This server cannot expunge only the selected messages. "
+                "UIDPLUS is required when MOVE is unavailable."
+            )
         self._select(mailbox)
         self._uid_store_deleted(",".join(uids))
 

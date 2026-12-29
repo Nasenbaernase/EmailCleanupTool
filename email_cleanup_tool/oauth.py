@@ -64,6 +64,19 @@ def scopes_satisfied(creds: Any, required: Sequence[str]) -> bool:
     return set(required).issubset(granted)
 
 
+def recorded_token_scopes(token_path: str | Path) -> set[str]:
+    """Return the scopes stored in a token JSON file, without trusting google-auth."""
+    path = Path(token_path).expanduser()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    scopes = payload.get("scopes") or payload.get("scope") or []
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    return {str(item) for item in scopes if item}
+
+
 def token_has_full_mail_scope(creds: Any) -> bool:
     granted = granted_scopes(creds)
     if not granted:
@@ -134,9 +147,14 @@ def load_or_authorize(
 
     token_file = Path(token_path).expanduser()
     creds = None
-    if token_file.is_file():
+    recorded = recorded_token_scopes(token_file) if token_file.is_file() else set()
+    if token_file.is_file() and SCOPE_FULL in recorded:
         try:
-            creds = credentials_cls.from_authorized_user_file(str(token_file), list(scopes))
+            # Do not pass the requested scopes: google-auth would replace the
+            # scopes actually saved in the token file.
+            creds = credentials_cls.from_authorized_user_file(str(token_file))
+        except TypeError:
+            creds = credentials_cls.from_authorized_user_file(str(token_file), list(recorded))
         except Exception:
             creds = None
     if creds and not token_has_full_mail_scope(creds):
@@ -146,6 +164,12 @@ def load_or_authorize(
     if creds and creds.refresh_token and scopes_satisfied(creds, scopes):
         try:
             creds.refresh(request_cls())
+            # Keep the scopes that were recorded at sign-in.
+            if recorded:
+                try:
+                    creds.scopes = list(recorded)
+                except Exception:
+                    pass
             _write_token(token_file, creds)
             return creds
         except Exception:
@@ -311,6 +335,7 @@ __all__ = [
     "email_from_id_token",
     "fetch_google_email",
     "legacy_modify_token_present",
+    "recorded_token_scopes",
     "load_or_authorize",
     "refresh_credentials",
     "resolve_gmail_address",

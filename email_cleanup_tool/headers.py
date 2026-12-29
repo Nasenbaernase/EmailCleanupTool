@@ -9,8 +9,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
-from email.utils import parseaddr, parsedate_to_datetime
+from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from typing import Optional
+
+UNKNOWN_SENDER = "(unknown sender)"
+REPLACEMENT_CHAR = "\ufffd"
 
 
 def decode_mime_header(value: Optional[str]) -> str:
@@ -41,6 +44,39 @@ def decode_mime_header(value: Optional[str]) -> str:
             return text
 
 
+def decode_header_bytes(raw: Optional[bytes]) -> str:
+    """Decode raw header bytes without replacing unknown octets.
+
+    UTF-8 is tried first. Latin-1 is the defined fallback so two different
+    8-bit addresses cannot collapse onto the same U+FFFD string.
+    """
+    data = raw or b""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def is_untrustworthy_address(address: Optional[str]) -> bool:
+    text = address or ""
+    return (not text) or text == UNKNOWN_SENDER or REPLACEMENT_CHAR in text
+
+
+def is_valid_mailbox(address: Optional[str]) -> bool:
+    """True when ``address`` looks like a single local@domain mailbox."""
+    text = normalize_email(address)
+    if not text or is_untrustworthy_address(text):
+        return False
+    if text.count("@") != 1 or " " in text or "," in text:
+        return False
+    local, _, domain = text.partition("@")
+    if not local or not domain or "." not in domain:
+        return False
+    if domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        return False
+    return True
+
+
 def normalize_email(address: Optional[str]) -> str:
     """Normalize a sender address so equivalent RFC 5322 forms group together.
 
@@ -61,22 +97,34 @@ def normalize_email(address: Optional[str]) -> str:
 
 
 def parse_from_header(from_header: Optional[str]) -> tuple[str, str]:
-    """Return (display_name, normalized_email) from a raw From header."""
-    decoded = decode_mime_header(from_header)
-    display_name, addr = parseaddr(decoded)
-    display_name = decode_mime_header(display_name).strip().strip('"')
-    email_addr = normalize_email(addr)
-    if not email_addr and decoded:
-        # parseaddr failed; try to salvage a bare address.
-        maybe = normalize_email(decoded)
-        if "@" in maybe and " " not in maybe:
-            email_addr = maybe
-            display_name = ""
-        else:
-            display_name = display_name or decoded
-    if not email_addr:
-        email_addr = "(unknown sender)"
-    return display_name, email_addr
+    """Return (display_name, normalized_email) from a raw From header.
+
+    Address structure is parsed before MIME display-name decoding so an
+    encoded-word cannot spoof the mailbox. The first valid address wins.
+    Anything without a trustworthy local@domain becomes ``(unknown sender)``.
+    """
+    raw = (from_header or "").strip()
+    if not raw:
+        return "", UNKNOWN_SENDER
+    chosen_name = ""
+    chosen_addr = ""
+    for name, addr in getaddresses([raw]):
+        normalized = normalize_email(addr)
+        if is_valid_mailbox(normalized):
+            chosen_name = name
+            chosen_addr = normalized
+            break
+    if not chosen_addr:
+        _ignored, addr = parseaddr(raw)
+        normalized = normalize_email(addr or raw)
+        if is_valid_mailbox(normalized):
+            chosen_addr = normalized
+    display_name = decode_mime_header(chosen_name).strip().strip('"')
+    if not display_name and not chosen_addr:
+        display_name = decode_mime_header(raw)
+    if not chosen_addr or is_untrustworthy_address(chosen_addr):
+        return display_name, UNKNOWN_SENDER
+    return display_name, chosen_addr
 
 
 def parse_date_header(date_header: Optional[str]) -> tuple[Optional[datetime], str]:
