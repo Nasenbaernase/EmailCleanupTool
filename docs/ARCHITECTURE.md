@@ -65,12 +65,14 @@ Default path is a user-local data directory (`headers.sqlite`), never the git tr
 
 Tables:
 
-- `messages(account_key, folder, msg_id, sender_email, display_name, subject, date_iso, timestamp, size_bytes)`
-- `sync_state` — resume cursor (`next_page_token` / oldest UID), indexed count, estimate, last sync, complete flag
+- `messages(account_key, folder, msg_id, sender_email, display_name, subject, date_iso, timestamp, size_bytes, search_fold)`
+- `sync_state` — resume cursor (`next_page_token` / oldest UID / newest UID), indexed count, estimate, last sync, complete flag, UIDVALIDITY
 
 On connect, the GUI paints cached distinct senders immediately, then the user can Refresh, Load More, or Pre-load. Deletes remove the matching `msg_id` rows so counts and MB totals drop at once.
 
-Sender totals are built with one newest-first scan of the current folder and reused until the cache changes. Opening an older cache adds `idx_messages_sender_timestamp` on `(account_key, folder, sender_email, timestamp DESC)` and keeps every stored header. Cached message ids are kept in memory after the first load so each later page does not reread the whole folder. Quick Filter asks SQLite for matching senders and messages instead of building every header in Python. During Pre-load, chunk saves still update progress immediately, but full pane rebuilds are coalesced, wait for at least twice the last rebuild time, and do the cache scan off the Tk thread. Each rebuild is tagged with a generation so a late result cannot restore an old sender selection. The finished state is always painted when the load ends. Quick Filter also runs off the Tk thread. Cache reads use a second SQLite connection so they do not block preload writes.
+Sender totals are built with one newest-first scan of the current folder and reused until the cache changes. Opening an older cache adds `idx_messages_sender_timestamp` on `(account_key, folder, sender_email, timestamp DESC)`, a precomputed `search_fold` column, and keeps every stored header. Quoted local parts such as `"alice.bob"@example.com` are rewritten to `alice.bob@example.com` on upgrade. Cached message ids are kept in memory after the first load so each later page does not reread the whole folder. Quick Filter asks SQLite for matching `search_fold` text instead of building every header in Python. During Pre-load, chunk saves still update progress immediately, but full pane rebuilds are coalesced, wait for at least twice the last rebuild time, and do the cache scan off the Tk thread. Each rebuild is tagged with a generation so a late result cannot restore an old sender selection. The finished state is always painted when the load ends. Quick Filter, sender selection, and the final refresh run off the Tk thread. Selecting a sender reloads only the message pane and status. Cache reads use a second SQLite connection so they do not block preload writes.
+
+Until the folder index is complete, Refresh keeps loading the next older window. After the index is complete, Refresh loads new mail oldest-first and advances `newest_uid` only through the contiguous UIDs that were actually fetched.
 
 `--preload` uses the same cache and checkpoints on Ctrl+C.
 
@@ -79,7 +81,7 @@ Sender totals are built with one newest-first scan of the current folder and reu
 - Tk runs on the main thread only.
 - Connect, page fetch, pre-load, body download, search, and delete run on daemon worker threads.
 - Workers push `progress` / `done` / `error` / `refresh` tuples onto a queue.
-- `SpamCleanerApp._poll_queue` drains that queue with `root.after` and updates widgets. Many `refresh` events from one poll are collapsed into a single `refresh_views()` call.
+- `SpamCleanerApp._poll_queue` drains that queue with `root.after` and updates widgets. Many `refresh` events from one poll are collapsed into one background view refresh.
 - A `threading.Event` implements Stop / Cancel.
 - The SQLite cache uses `check_same_thread=False` plus a re-entrant lock.
 
@@ -91,4 +93,6 @@ Sender totals are built with one newest-first scan of the current folder and reu
 - Permanent delete is labeled irreversible.
 - Demo Mode lets the user rehearse the flow with no mailbox access.
 - Header parsing uses `email.utils.parseaddr` and `email.header.decode_header`; malformed headers do not crash the UI.
-- Addresses are lowercased so mixed-case aliases group together.
+- Addresses are lowercased so mixed-case aliases group together. Quoted local parts group with the unquoted form.
+- UIDVALIDITY is stored per folder. Deletes pass the expected value and re-check it every time the source folder is selected, including after a reconnect. Gmail permanent delete checks Trash with Trash's own UIDVALIDITY.
+- A missing Trash folder is not guessed. The delete stops and asks for the Trash folder name.

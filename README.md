@@ -91,7 +91,7 @@ Keyboard shortcuts: **F5** refresh, **Delete** bulk-delete, **Ctrl+F** focus the
 The app never downloads an entire 500,000-message Inbox at once.
 
 - Type a header count in **Headers** (default **1000**) and click **OK** or press Enter. The app validates that the value is a positive integer, stores it, and updates the status bar. **OK does not start a download.**
-- Click **Refresh** to load up to that many headers. The default is **1000**. Until the folder index is complete, Refresh keeps loading the next older window. After the index is complete, Refresh loads new mail that arrived since the last high-water mark.
+- Click **Refresh** to load up to that many headers. The default is **1000**. Until the folder index is complete, Refresh keeps loading the next older window. After the index is complete, Refresh loads new mail oldest-first from the last high-water mark, so a cancel cannot skip lower UIDs.
 - **Load More** continues from the saved cursor (IMAP UID window, newest first).
 - **Stop / Cancel** pauses loading; headers already fetched stay in the local SQLite cache.
 - **Pre-load Index** keeps paging in the background until the folder is fully indexed.

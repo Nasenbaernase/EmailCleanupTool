@@ -477,7 +477,7 @@ Result: **102 passed**.
 
 A real Tk event-loop smoke test typed a Quick Filter, selected a sender while the background compute was running, and clicked around afterward. The filtered sender list and `controller.query` stayed in place.
 
-## Independent QA fixes (2026-12-29)
+## Independent QA fixes (2026-12-28)
 
 Independent QA tested PR #4, which includes PR #3. The owner asked for every finding to be fixed before a retest. PR #3 was not modified.
 
@@ -514,3 +514,45 @@ Result: **116 passed**.
 | Fake IMAP preload of 500,000 headers | 122.968 s, folder complete |
 
 The preload is slower than the earlier 80 s run because each page now checks UIDVALIDITY and the fake server does more bookkeeping. Sender-list and filter times stayed under one second.
+
+## QA follow-up on incomplete fixes (2026-12-28)
+
+A second review found that several QA fixes were incomplete. These changes stay on PR #4. PR #3 was not modified. Refresh still loads older mail until the folder is fully indexed.
+
+### Findings and fixes
+
+1. **New-mail gaps.** New mail is fetched oldest-first. `newest_uid` advances only through the contiguous fetched prefix. The old highest-UID repair now runs once as a cache migration, so an interrupted refresh cannot jump the high-water mark over a gap. If the highest UID cannot be read, the fallback takes the lowest new UIDs.
+2. **Preload cost.** `max_cached_uid` is no longer scanned on every page.
+3. **UIDVALIDITY on delete.** The expected value is passed into `delete_ids` and checked every time the source folder is selected, including after reconnects. A mismatch aborts the whole delete. Gmail Trash uses Trash's own UIDVALIDITY. Page load and exact-sender search also fail if UIDVALIDITY changes while they run.
+4. **Legacy caches.** A cache with no stored UIDVALIDITY is kept only when a sample of cached sender, subject, date, and size still matches the server. A transient error leaves the cache in place and surfaces the error.
+5. **COPY and search quoting.** MOVE or UIDPLUS is checked before COPY, so a server that cannot finish the move does not leave a duplicate in Trash. `imap_quote` rejects CR, LF, and other control characters. A cancelled exact-sender scan is not cached.
+6. **Missing-mail reconcile.** Each refresh checks the next bounded UID range with `UID SEARCH`, then rotates. UIDVALIDITY is synced first. Cancellation, errors, and unreadable SEARCH replies prune nothing.
+7. **Sender selection and counts.** Selecting a sender reloads only the message pane and status in the background. The selected count follows the Quick Filter, and All Senders also notes the 2,000-row cap. Quick Filter uses a precomputed `search_fold` column.
+8. **Token write.** The token file is created with `tempfile.mkstemp` and mode 0600, then replaced atomically. A leftover `.tmp` from the older writer is removed. A real `google.oauth2.credentials.Credentials` loaded from `token-imap.json` reports its scopes, so a normal restart does not force another sign-in. A credentials object with no recorded scopes is still rejected.
+9. **Quoted senders.** Existing cache rows with the old quoted local-part form are normalized on upgrade.
+10. **Architecture diagram.** The diagram was redrawn in the original layered style, with readable labels, arrows between layers, and Gmail IMAP OAuth.
+11. **Build log date.** This entry and the previous QA entry are dated 2026-12-28.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **136 passed**. The suite includes a real Tk event loop.
+
+A real Tk smoke test typed a Quick Filter, selected a sender, and kept the filter in place.
+
+500,000-message timings after this follow-up:
+
+| Step | Result |
+| --- | --- |
+| Sender list | 0.865 s |
+| Quick Filter in the controller | 0.258 s |
+| GUI full refresh | 0.617 s |
+| GUI Quick Filter | 1.247 s |
+| GUI sender selection | 0.330 s |
+| Selected sender count | 0.000 s |
+| Fake IMAP preload of 500,000 headers | 105.747 s, folder complete |
+
+Preload is faster than the 122.968 s run because pages no longer scan every cached id. It is still slower than the earlier 80 s run because each page checks UIDVALIDITY.
