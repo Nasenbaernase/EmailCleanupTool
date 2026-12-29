@@ -20,10 +20,19 @@ IMAP_UID_SEARCH_SPAN = 2000
 IMAP_UID_SEARCH_SPAN_MAX = 20000
 
 
+def imap_quote(value: str) -> str:
+    """Quote an IMAP string and escape backslash and double-quote."""
+    escaped = (value or "").replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def imap_from_search(sender_email: str) -> str:
-    """IMAP ``UID SEARCH`` criteria for one sender address."""
-    quoted = (sender_email or "").replace('"', "").strip()
-    return f'FROM "{quoted}"'
+    """IMAP ``UID SEARCH`` criteria for one sender address.
+
+    IMAP ``FROM`` is a substring match over the whole header, so callers must
+    still verify the parsed address before deleting.
+    """
+    return f"FROM {imap_quote((sender_email or '').strip())}"
 
 
 def chunk_ids(msg_ids: Sequence[str] | Iterable[str], size: int) -> Iterator[list[str]]:

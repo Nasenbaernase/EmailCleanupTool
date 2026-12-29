@@ -42,14 +42,22 @@ def decode_mime_header(value: Optional[str]) -> str:
 
 
 def normalize_email(address: Optional[str]) -> str:
-    """Lowercase and strip a sender address so mixed-case aliases group together."""
+    """Normalize a sender address so equivalent RFC 5322 forms group together.
+
+    Domain names are case-insensitive. A quoted local part such as
+    ``"alice.bob"`` is the same mailbox as ``alice.bob``. The app also
+    lowercases the local part so mixed-case aliases group together.
+    """
     if not address:
         return ""
-    cleaned = address.strip().strip("<>").strip().lower()
-    # Drop surrounding quotes that some clients leave on the local part.
-    if cleaned.startswith('"') and cleaned.endswith('"') and "@" in cleaned:
-        cleaned = cleaned[1:-1]
-    return cleaned
+    cleaned = address.strip().strip("<>").strip()
+    if "@" not in cleaned:
+        return cleaned.lower()
+    local, _, domain = cleaned.rpartition("@")
+    local = local.strip()
+    if len(local) >= 2 and local[0] == '"' and local[-1] == '"':
+        local = local[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return f"{local.lower()}@{domain.strip().lower()}"
 
 
 def parse_from_header(from_header: Optional[str]) -> tuple[str, str]:
@@ -110,8 +118,13 @@ def bytes_to_mb(size_bytes: int) -> float:
 
 
 def format_size_mb(size_bytes: int) -> str:
-    """Sender totals, status bar, and delete confirmation use megabytes."""
-    mb = bytes_to_mb(size_bytes)
+    """Sender totals, status bar, and delete confirmation use readable units."""
+    value = max(0, int(size_bytes or 0))
+    mb = bytes_to_mb(value)
+    if value and mb < 0.01:
+        return format_message_size(value)
+    if value == 0:
+        return "0 KB"
     return f"{mb:,.2f} MB"
 
 

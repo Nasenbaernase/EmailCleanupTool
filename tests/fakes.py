@@ -33,6 +33,8 @@ class FakeIMAP:
         self.logged_in = False
         self.fail_login = False
         self.supports_move = supports_move
+        self.uidvalidity = 1
+        self.untagged_responses: dict[str, list[bytes]] = {}
         self.starttls_called = False
         self.fail_authenticate = False
         self.drop_after_commands: Optional[int] = None
@@ -114,7 +116,7 @@ class FakeIMAP:
         uids = [m.uid for m in self._in_selected()]
         self.selected = previous
         uidnext = (max(uids) + 1) if uids else 1
-        return "OK", [f"{name} (UIDNEXT {uidnext})".encode("ascii")]
+        return "OK", [f"{name} (UIDNEXT {uidnext} UIDVALIDITY {self.uidvalidity})".encode("ascii")]
 
     def select(self, mailbox):
         self._maybe_drop()
@@ -122,6 +124,7 @@ class FakeIMAP:
         self.selected = name
         self.commands.append(("SELECT", name))
         count = len(self._in_selected())
+        self.untagged_responses["UIDVALIDITY"] = [str(self.uidvalidity).encode("ascii")]
         return "OK", [str(count).encode("ascii")]
 
     def fetch(self, message_set, spec):
@@ -160,6 +163,17 @@ class FakeIMAP:
         if command == "MOVE":
             return self._move(args)
         if command == "EXPUNGE":
+            wanted = set(self._parse_uid_set(str(args[0]) if args else ""))
+            self.messages = [
+                m
+                for m in self.messages
+                if not (
+                    m.folder == self._folder_key()
+                    and m.uid in wanted
+                    and getattr(m, "deleted", False)
+                )
+            ]
+            self._rebuild_index()
             return "OK", [b""]
         return "NO", [b"unknown"]
 

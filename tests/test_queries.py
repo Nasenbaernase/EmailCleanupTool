@@ -5,7 +5,7 @@ from email_cleanup_tool.queries import IMAP_DELETE_BATCH, IMAP_FETCH_CHUNK, chun
 
 def test_imap_from_search_and_chunking():
     assert imap_from_search("promo@deals-blast.example") == 'FROM "promo@deals-blast.example"'
-    assert imap_from_search('bad"addr@example.com') == 'FROM "badaddr@example.com"'
+    assert imap_from_search('bad"addr@example.com') == 'FROM "bad\\"addr@example.com"'
     ids = [str(i) for i in range(250)]
     imap_batches = list(chunk_ids(ids, IMAP_DELETE_BATCH))
     assert IMAP_DELETE_BATCH == 100

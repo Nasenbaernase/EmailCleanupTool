@@ -39,7 +39,8 @@ def test_malformed_from_header_does_not_raise():
 
 
 def test_size_formatting_uses_mb_for_totals_and_human_units_for_messages():
-    assert format_size_mb(0) == "0.00 MB"
+    assert format_size_mb(0) == "0 KB"
+    assert format_size_mb(512) == "0.5 KB"
     assert format_size_mb(int(0.18 * 1024 * 1024)) == "0.18 MB"
     assert format_size_mb(int(12.45 * 1024 * 1024)) == "12.45 MB"
     assert format_message_size(42 * 1024) == "42.0 KB"

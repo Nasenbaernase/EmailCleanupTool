@@ -79,7 +79,7 @@ def test_three_pane_layout_columns_and_toolbar(cache_path):
     assert len(children) >= 9
     first_sender = children[1]
     values = app.sender_tree.item(first_sender, "values")
-    assert values[3].endswith(" MB")
+    assert values[3].endswith(" MB") or values[3].endswith(" KB")
 
     app.sender_tree.selection_set(first_sender)
     app._on_sender_selected()

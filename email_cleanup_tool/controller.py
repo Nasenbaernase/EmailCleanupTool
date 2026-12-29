@@ -163,6 +163,109 @@ class SpamCleanerController:
             return None
         return self.cache.get_sync_state(self.account_key, self.folder.value)
 
+    def _backend_uidvalidity(self, backend: SpamBackend) -> str:
+        reader = getattr(backend, "folder_uidvalidity", None)
+        if not callable(reader):
+            return ""
+        return str(reader(self.folder) or "")
+
+    def _sync_uidvalidity(self, backend: SpamBackend) -> None:
+        live = self._backend_uidvalidity(backend)
+        if not live:
+            return
+        state = self.cache.get_sync_state(self.account_key, self.folder.value)
+        cached_count = self.cache.count_messages(self.account_key, self.folder.value)
+        if state.uidvalidity and state.uidvalidity != live:
+            self.cache.reset_folder(self.account_key, self.folder.value)
+            self.cache.set_uidvalidity(self.account_key, self.folder.value, live)
+            return
+        if not state.uidvalidity and cached_count:
+            if not self._sample_cached_uids_exist(backend):
+                self.cache.reset_folder(self.account_key, self.folder.value)
+        self.cache.set_uidvalidity(self.account_key, self.folder.value, live)
+
+    def _sample_cached_uids_exist(self, backend: SpamBackend) -> bool:
+        checker = getattr(backend, "existing_uids", None)
+        if not callable(checker):
+            return False
+        ids = sorted(
+            (item for item in self.cache.known_ids(self.account_key, self.folder.value) if str(item).isdigit()),
+            key=lambda item: int(item),
+        )
+        if not ids:
+            return True
+        sample = list(dict.fromkeys([ids[0], ids[len(ids) // 2], ids[-1]]))
+        try:
+            found = checker(self.folder, sample)
+        except Exception:
+            return False
+        return set(sample).issubset(found)
+
+    def _require_matching_uidvalidity(self, backend: SpamBackend) -> None:
+        live = self._backend_uidvalidity(backend)
+        stored = self.cache.get_sync_state(self.account_key, self.folder.value).uidvalidity
+        if not live or not stored or live != stored:
+            raise RuntimeError(
+                "The folder's UIDVALIDITY changed or could not be verified. "
+                "Refresh the folder before deleting so stale message ids are not used."
+            )
+
+    def _repair_newest_uid(self) -> None:
+        state = self.cache.get_sync_state(self.account_key, self.folder.value)
+        highest = self.cache.max_cached_uid(self.account_key, self.folder.value)
+        if highest is None:
+            return
+        current = state.cursor.newest_uid
+        try:
+            current_n = int(current) if current and str(current).isdigit() else 0
+        except ValueError:
+            current_n = 0
+        if current_n >= highest:
+            return
+        repaired = PageCursor(
+            token=state.cursor.token,
+            oldest_uid=state.cursor.oldest_uid,
+            newest_uid=str(highest),
+            offset=state.cursor.offset,
+            complete=state.cursor.complete,
+        )
+        self.cache.save_sync_state(
+            self.account_key,
+            self.folder.value,
+            repaired,
+            estimated_total=state.estimated_total,
+            complete=state.complete,
+        )
+
+    def reconcile_missing_messages(self, limit: int = 2000) -> int:
+        """Remove cached ids the server confirms are gone. No-op on errors."""
+        backend = self.backend
+        checker = getattr(backend, "existing_uids", None)
+        if backend is None or not callable(checker) or not self.account_key:
+            return 0
+        ids = sorted(
+            (item for item in self.cache.known_ids(self.account_key, self.folder.value) if str(item).isdigit()),
+            key=lambda item: int(item),
+        )
+        if not ids:
+            return 0
+        window = ids[: max(1, int(limit))]
+        try:
+            found = checker(self.folder, window)
+        except Exception:
+            return 0
+        missing = [item for item in window if item not in found]
+        if not missing:
+            return 0
+        return self.cache.delete_messages(self.account_key, self.folder.value, missing)
+
+    def selected_message_count(self, sender_emails: Sequence[str]) -> int:
+        if not self.account_key or not sender_emails:
+            return 0
+        return self.cache.count_messages_for_senders(
+            self.account_key, self.folder.value, sender_emails
+        )
+
     def load_page(
         self,
         *,
@@ -173,6 +276,8 @@ class SpamCleanerController:
         on_saved: Optional[Callable[[], None]] = None,
     ) -> int:
         backend = self._require_backend()
+        self._sync_uidvalidity(backend)
+        self._repair_newest_uid()
         state = self.cache.get_sync_state(self.account_key, self.folder.value)
         newer_than = None
         cursor: Optional[PageCursor] = None
@@ -252,8 +357,13 @@ class SpamCleanerController:
             merged.newest_uid = state.cursor.newest_uid
         if result.messages and not merged.newest_uid:
             merged.newest_uid = result.messages[0].msg_id
-        if refresh_new and result.messages:
-            merged.newest_uid = result.messages[0].msg_id
+        if refresh_new and result.cursor.newest_uid:
+            merged.newest_uid = result.cursor.newest_uid
+        if state.cursor.newest_uid and merged.newest_uid:
+            try:
+                merged.newest_uid = str(max(int(state.cursor.newest_uid), int(merged.newest_uid)))
+            except ValueError:
+                pass
         self.cache.save_sync_state(
             self.account_key,
             self.folder.value,
@@ -344,6 +454,7 @@ class SpamCleanerController:
         if scope is DeleteScope.LOADED:
             return self.loaded_ids_for_senders(sender_emails)
         backend = self._require_backend()
+        self._require_matching_uidvalidity(backend)
         ids: list[str] = []
         for email in sender_emails:
             found = backend.search_all_sender_ids(
@@ -360,6 +471,7 @@ class SpamCleanerController:
         cancelled: Optional[CancelFn] = None,
     ) -> DeleteResult:
         backend = self._require_backend()
+        self._require_matching_uidvalidity(backend)
         freed = self.size_for_ids(msg_ids)
         result = backend.delete_ids(
             self.folder, msg_ids, mode, progress=progress, cancelled=cancelled

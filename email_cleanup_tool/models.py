@@ -179,6 +179,7 @@ class SyncState:
     estimated_total: Optional[int] = None
     last_sync_time: str = ""
     complete: bool = False
+    uidvalidity: str = ""
 
 
 @dataclass

@@ -230,6 +230,15 @@ class DemoBackend(SpamBackend):
         self._require()
         return self._bodies.get(msg_id, "")
 
+    def folder_uidvalidity(self, folder: FolderId) -> str:
+        self._require()
+        return "1"
+
+    def existing_uids(self, folder: FolderId, msg_ids: Sequence[str]) -> set[str]:
+        self._require()
+        present = {message.msg_id for message in self._folders[folder]}
+        return {str(msg_id) for msg_id in msg_ids if str(msg_id) in present}
+
     def search_sender_ids(
         self,
         folder: FolderId,

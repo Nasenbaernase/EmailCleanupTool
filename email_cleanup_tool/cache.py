@@ -115,6 +115,7 @@ class HeaderCache:
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._ensure_size_column_locked()
+            self._ensure_sync_columns_locked()
             self._ensure_indexes_locked()
             self._conn.commit()
         # A second WAL connection lets long UI reads run without holding the
@@ -137,6 +138,16 @@ class HeaderCache:
         if "size_bytes" not in columns:
             self._conn.execute(
                 "ALTER TABLE messages ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0"
+            )
+
+    def _ensure_sync_columns_locked(self) -> None:
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(sync_state)").fetchall()
+        }
+        if "uidvalidity" not in columns:
+            self._conn.execute(
+                "ALTER TABLE sync_state ADD COLUMN uidvalidity TEXT NOT NULL DEFAULT ''"
             )
 
     def _ensure_indexes_locked(self) -> None:
@@ -509,6 +520,7 @@ class HeaderCache:
             estimated_total=row["estimated_total"],
             last_sync_time=row["last_sync_time"] or "",
             complete=bool(row["complete"]),
+            uidvalidity=str(row["uidvalidity"] or "") if "uidvalidity" in row.keys() else "",
         )
 
     def save_sync_state(
@@ -561,6 +573,57 @@ class HeaderCache:
             )
             self._conn.commit()
         return self.get_sync_state(account_key, folder)
+
+    def set_uidvalidity(self, account_key: str, folder: str, uidvalidity: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO sync_state (account_key, folder, uidvalidity)
+                VALUES (?, ?, ?)
+                ON CONFLICT(account_key, folder) DO UPDATE SET uidvalidity=excluded.uidvalidity
+                """,
+                (account_key, folder, str(uidvalidity or "")),
+            )
+            self._conn.commit()
+
+    def reset_folder(self, account_key: str, folder: str) -> None:
+        """Drop local cache rows for one folder. Server mail is not touched."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM messages WHERE account_key=? AND folder=?",
+                (account_key, folder),
+            )
+            self._conn.execute(
+                "DELETE FROM sync_state WHERE account_key=? AND folder=?",
+                (account_key, folder),
+            )
+            self._known_ids.pop((account_key, folder), None)
+            self._conn.commit()
+            self._generation += 1
+
+    def max_cached_uid(self, account_key: str, folder: str) -> Optional[int]:
+        ids = [
+            int(msg_id)
+            for msg_id in self.known_ids(account_key, folder)
+            if str(msg_id).isdigit()
+        ]
+        return max(ids) if ids else None
+
+    def count_messages_for_senders(
+        self, account_key: str, folder: str, sender_emails: Sequence[str]
+    ) -> int:
+        if not sender_emails:
+            return 0
+        placeholders = ",".join("?" for _ in sender_emails)
+        with self._read_lock:
+            row = self._read_conn.execute(
+                f"""
+                SELECT COUNT(*) AS n FROM messages
+                WHERE account_key=? AND folder=? AND sender_email IN ({placeholders})
+                """,
+                [account_key, folder, *sender_emails],
+            ).fetchone()
+        return int(row["n"] if row else 0)
 
     def known_ids(self, account_key: str, folder: str) -> set[str]:
         """Return cached message ids, loading them from SQLite only once per folder."""

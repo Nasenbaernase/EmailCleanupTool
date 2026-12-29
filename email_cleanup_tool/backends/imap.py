@@ -8,7 +8,13 @@ import re
 from email.message import Message
 from typing import Callable, Iterable, Optional, Sequence
 
-from ..headers import decode_mime_header, parse_date_header, parse_from_header, snippet_from_text
+from ..headers import (
+    decode_mime_header,
+    normalize_email,
+    parse_date_header,
+    parse_from_header,
+    snippet_from_text,
+)
 from ..models import (
     DeleteMode,
     DeleteResult,
@@ -234,7 +240,7 @@ def discover_special_folders(
     return {
         "inbox": inbox,
         "spam": spam or "Spam",
-        "trash": trash or "Trash",
+        "trash": trash or "",
     }
 
 
@@ -279,6 +285,7 @@ class ImapBackend(SpamBackend):
         self._capabilities: set[str] = set()
         self._uid_cache: dict[str, list[int]] = {}
         self._sender_uid_cache: dict[tuple[str, str], list[int]] = {}
+        self._uidvalidity: dict[str, str] = {}
         self._session_wanted = False
 
     def is_gmail_host(self) -> bool:
@@ -511,12 +518,74 @@ class ImapBackend(SpamBackend):
             if typ != "OK":
                 raise BackendError(f"Could not open IMAP folder {mailbox}.")
             self._selected = mailbox
+            self._uidvalidity[mailbox] = self._read_uidvalidity(client, mailbox)
             try:
                 return int(data[0])
             except (TypeError, ValueError, IndexError):
                 return 0
 
         return int(self._with_reconnect(_do_select) or 0)
+
+    def _read_uidvalidity(self, client, mailbox: str) -> str:
+        untagged = getattr(client, "untagged_responses", None) or {}
+        values = untagged.get("UIDVALIDITY") or untagged.get(b"UIDVALIDITY") or []
+        if values:
+            raw = values[-1]
+            text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+            digits = "".join(ch for ch in text if ch.isdigit())
+            if digits:
+                return digits
+        status = getattr(client, "status", None)
+        if callable(status):
+            quoted = f'"{mailbox}"' if " " in mailbox or "/" in mailbox or "." in mailbox else mailbox
+            try:
+                typ, data = status(quoted, "(UIDVALIDITY)")
+            except Exception:
+                typ, data = "NO", None
+            if typ == "OK" and data and data[0]:
+                raw = data[0]
+                text = raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+                match = re.search(r"UIDVALIDITY\s+(\d+)", text, re.IGNORECASE)
+                if match:
+                    return match.group(1)
+        return ""
+
+    def folder_uidvalidity(self, folder: FolderId) -> str:
+        mailbox = self.folder_name(folder)
+        # Always re-select so a UIDVALIDITY change is visible before delete.
+        self._select(mailbox)
+        return self._uidvalidity.get(mailbox, "")
+
+    def existing_uids(self, folder: FolderId, msg_ids: Sequence[str]) -> set[str]:
+        """Return UIDs the server confirms still exist. Raises on fetch failure."""
+        mailbox = self.folder_name(folder)
+        self._select(mailbox)
+        wanted = [int(item) for item in msg_ids if str(item).isdigit()]
+        found: set[str] = set()
+        for start in range(0, len(wanted), FETCH_CHUNK):
+            chunk = wanted[start : start + FETCH_CHUNK]
+            if not chunk:
+                continue
+            uid_set = compact_uid_set(chunk)
+
+            def _do_fetch(uid_set=uid_set):
+                client = self._client()
+                typ, data = client.uid("FETCH", uid_set, "(UID)")
+                if typ != "OK" or data is None:
+                    raise BackendError("IMAP UID existence check failed.")
+                return data
+
+            data = self._with_reconnect(_do_fetch)
+            for item in data or []:
+                blob = b""
+                if isinstance(item, tuple):
+                    blob = _as_bytes(item[0])
+                elif isinstance(item, bytes):
+                    blob = item
+                match = _UID_RE.search(blob)
+                if match:
+                    found.add(match.group(1).decode("ascii"))
+        return found
 
     def _uid_search(self, criteria: str) -> list[int]:
         def _do_search():
@@ -684,12 +753,15 @@ class ImapBackend(SpamBackend):
             elif highest <= int(newer_than_uid):
                 window = []
             else:
+                # Take the next contiguous UIDs after the high-water mark.
+                # Loading the newest page_size would skip mail in between.
                 window, _exhausted = self._uid_window(
                     int(newer_than_uid) + 1,
                     highest,
                     page_size,
-                    reverse=True,
+                    reverse=False,
                 )
+                window.sort(reverse=True)
             complete = True
         elif cursor and cursor.oldest_uid and str(cursor.oldest_uid).isdigit():
             window, complete = self._uid_window(
@@ -752,8 +824,13 @@ class ImapBackend(SpamBackend):
         messages: list[SpamMessage] = []
         fetched_uids: list[int] = []
         by_uid = {int(item.msg_id): item for item in sequence_messages}
+        if used_sequence_fetch and sequence_messages:
+            # Sequence FETCH already retrieved these UIDs, including a cancel
+            # after the first 400-header chunk.
+            fetched_uids = [int(item.msg_id) for item in sequence_messages]
+            messages = [item for item in sequence_messages if item.msg_id not in cached_ids]
 
-        for start in range(0, len(window), FETCH_CHUNK):
+        for start in range(0, 0 if used_sequence_fetch else len(window), FETCH_CHUNK):
             if cancelled and cancelled():
                 cancelled_now = True
                 complete = False
@@ -783,27 +860,35 @@ class ImapBackend(SpamBackend):
             complete = False
 
         newest = None
-        if window:
-            newest = str(window[0])
-        elif cursor:
+        if newer_than_uid:
+            fetched_new = [uid for uid in fetched_uids if uid > int(newer_than_uid)]
+            if fetched_new and not cancelled_now:
+                newest = str(max(fetched_new))
+            elif fetched_new and cancelled_now:
+                # Advance only through mail that was actually fetched.
+                newest = str(max(fetched_new))
+            elif cursor:
+                newest = cursor.newest_uid
+            if cursor and cursor.newest_uid and newest:
+                try:
+                    newest = str(max(int(newest), int(cursor.newest_uid)))
+                except ValueError:
+                    pass
+        elif cursor and cursor.newest_uid:
             newest = cursor.newest_uid
-        if newer_than_uid and cursor and cursor.newest_uid:
-            try:
-                newest = str(max(int(newest or 0), int(cursor.newest_uid)))
-            except ValueError:
-                pass
+        elif window:
+            newest = str(max(window))
+        elif fetched_uids:
+            newest = str(max(fetched_uids))
 
         if newer_than_uid:
             next_oldest = cursor.oldest_uid if cursor else None
         elif fetched_uids:
             next_oldest = str(min(fetched_uids))
+        elif sequence_messages:
+            next_oldest = str(min(int(item.msg_id) for item in sequence_messages))
         else:
             next_oldest = cursor.oldest_uid if cursor else None
-
-        # Refresh of newer mail must not move the older-mail cursor, and a
-        # cancelled newer-mail pass must keep the previous newest UID.
-        if newer_than_uid and cancelled_now and cursor:
-            newest = cursor.newest_uid
 
         return PageResult(
             messages=messages,
@@ -925,7 +1010,8 @@ class ImapBackend(SpamBackend):
         cache_key = (mailbox, (sender_email or "").strip().lower())
         cached = self._sender_uid_cache.get(cache_key)
         if cached is None:
-            cached = self._uid_search(imap_from_search(sender_email))
+            candidates = self._uid_search(imap_from_search(sender_email))
+            cached = self._uids_with_exact_sender(candidates, sender_email, cancelled=cancelled)
             cached.sort(reverse=True)
             self._sender_uid_cache[cache_key] = list(cached)
         uids = list(cached)
@@ -938,6 +1024,32 @@ class ImapBackend(SpamBackend):
             cursor=PageCursor(offset=next_offset, complete=next_offset >= len(uids)),
             estimated_total=len(uids),
         )
+
+    def _uids_with_exact_sender(
+        self,
+        uids: Sequence[int],
+        sender_email: str,
+        cancelled: Optional[CancelCallback] = None,
+    ) -> list[int]:
+        """Keep SEARCH hits whose parsed From address exactly matches."""
+        wanted = normalize_email(sender_email)
+        if not wanted or not uids:
+            return []
+        matched: list[int] = []
+        for start in range(0, len(uids), FETCH_CHUNK):
+            if cancelled and cancelled():
+                break
+            chunk = list(uids[start : start + FETCH_CHUNK])
+            fetched = self._fetch_headers(chunk)
+            by_uid = {int(item.msg_id): item for item in fetched}
+            for uid in chunk:
+                item = by_uid.get(int(uid))
+                if item is None:
+                    continue
+                parsed = normalize_email(item.sender_email)
+                if parsed and parsed == wanted and parsed != "(unknown sender)":
+                    matched.append(int(uid))
+        return matched
 
     def delete_ids(
         self,
@@ -952,7 +1064,17 @@ class ImapBackend(SpamBackend):
         if not ids:
             return result
         mailbox = self.folder_name(folder)
-        trash = self._trash_name or "Trash"
+        trash = (self._trash_name or "").strip()
+        if mode is DeleteMode.TRASH and not trash:
+            raise BackendError(
+                "No Trash folder was found. Set the Trash folder in Connect / Account, "
+                "or create a Trash mailbox on the server."
+            )
+        if mode is DeleteMode.PERMANENT and self.is_gmail_account() and not trash:
+            raise BackendError(
+                "No Trash folder was found. Set the Trash folder in Connect / Account "
+                "before permanently deleting Gmail messages."
+            )
         processed = 0
         for batch in chunk_ids(ids, DELETE_BATCH):
             if cancelled and cancelled():
@@ -980,12 +1102,23 @@ class ImapBackend(SpamBackend):
             typ, _ = client.uid("STORE", uid_set, "+FLAGS", r"(\Deleted)")
             if typ != "OK":
                 raise BackendError("IMAP STORE \\Deleted failed.")
-            try:
-                client.expunge()
-            except Exception as exc:
-                if self._is_disconnect_error(exc):
-                    raise
-                client.uid("EXPUNGE", uid_set)
+            if not self._has_capability("UIDPLUS"):
+                # Folder-wide EXPUNGE would remove unrelated \\Deleted mail.
+                try:
+                    client.uid("STORE", uid_set, "-FLAGS", r"(\Deleted)")
+                except Exception:
+                    pass
+                raise BackendError(
+                    "This server cannot expunge only the selected messages. "
+                    "UIDPLUS is required when MOVE is unavailable."
+                )
+            typ, _ = client.uid("EXPUNGE", uid_set)
+            if typ != "OK":
+                try:
+                    client.uid("STORE", uid_set, "-FLAGS", r"(\Deleted)")
+                except Exception:
+                    pass
+                raise BackendError("IMAP UID EXPUNGE failed.")
 
         self._with_reconnect(_do_store)
 
@@ -1004,6 +1137,10 @@ class ImapBackend(SpamBackend):
                 except Exception as exc:
                     if self._is_disconnect_error(exc):
                         raise
+            if not trash:
+                raise BackendError(
+                    "No Trash folder was found. Set the Trash folder in Connect / Account."
+                )
             typ, _ = client.uid("COPY", uid_set, f'"{trash}"')
             if typ != "OK":
                 raise BackendError(f"Could not copy messages to {trash}.")
