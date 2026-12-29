@@ -15,8 +15,10 @@ from ..backends.gmail_imap import GmailImapOAuthBackend
 from ..backends.imap import ImapBackend
 from ..controller import SpamCleanerController
 from ..headers import format_display_date, format_message_size, format_size_mb
+from ..headers import is_untrustworthy_address
 from ..models import (
     DEFAULT_PAGE_SIZE,
+    MESSAGE_LIST_LIMIT,
     DeleteMode,
     DeleteScope,
     FolderId,
@@ -57,10 +59,13 @@ class SpamCleanerApp:
         self._last_refresh_duration = 0.0
         self._view_refresh_pending = False
         self._interactive_refresh_pending = False
+        self._selection_refresh_pending = False
         self._view_refresh_running = False
         self._view_generation = 0
         self._suppress_sender_select = False
         self._painted_selection: tuple[str, ...] = ()
+        self._painted_folder = None
+        self._painted_account = ""
         self._search_after: Optional[str] = None
 
         self.folder_var = tk.StringVar(value="Inbox")
@@ -383,8 +388,8 @@ class SpamCleanerApp:
             order_column=snapshot["message_sort_column"],
             descending=snapshot["message_sort_desc"],
         )
-        selected_messages = self.controller.selected_message_count(
-            sender_emails or None, query=snapshot["query"]
+        selected_messages = self._selected_count_for_view(
+            sender_emails, snapshot["query"], messages
         )
         status = self.controller.status_summary(
             len(sender_emails), selected_messages, folder=folder
@@ -393,6 +398,7 @@ class SpamCleanerApp:
             status += f"  |  Showing first {len(messages)} of {selected_messages}"
         return {
             "generation": snapshot["generation"],
+            "account_key": snapshot["account_key"],
             "groups": groups,
             "total_count": total_count,
             "total_size": total_size,
@@ -427,8 +433,8 @@ class SpamCleanerApp:
             order_column=snapshot["message_sort_column"],
             descending=snapshot["message_sort_desc"],
         )
-        selected_messages = self.controller.selected_message_count(
-            sender_emails or None, query=snapshot["query"]
+        selected_messages = self._selected_count_for_view(
+            sender_emails, snapshot["query"], messages
         )
         status = self.controller.status_summary(
             len(sender_emails), selected_messages, folder=folder
@@ -437,6 +443,7 @@ class SpamCleanerApp:
             status += f"  |  Showing first {len(messages)} of {selected_messages}"
         return {
             "generation": snapshot["generation"],
+            "account_key": snapshot["account_key"],
             "selection_only": True,
             "groups": None,
             "total_count": 0,
@@ -451,12 +458,21 @@ class SpamCleanerApp:
             "message_sort_desc": snapshot["message_sort_desc"],
         }
 
+    def _selected_count_for_view(self, sender_emails, query, messages) -> int:
+        """Avoid a second full-folder count when the pane is not capped."""
+        if len(messages) < MESSAGE_LIST_LIMIT:
+            return len(messages)
+        return self.controller.selected_message_count(sender_emails or None, query=query)
+
     def _start_background_view_refresh(
         self, *, interactive: bool = False, selection_only: bool = False
     ) -> None:
         if self._view_refresh_running:
-            if interactive:
+            if interactive and selection_only and not self._interactive_refresh_pending:
+                self._selection_refresh_pending = True
+            elif interactive:
                 self._interactive_refresh_pending = True
+                self._selection_refresh_pending = False
             else:
                 self._view_refresh_pending = True
             return
@@ -486,7 +502,12 @@ class SpamCleanerApp:
         self._view_refresh_running = False
         if self._interactive_refresh_pending:
             self._interactive_refresh_pending = False
+            self._selection_refresh_pending = False
             self._start_background_view_refresh(interactive=True)
+            return
+        if self._selection_refresh_pending:
+            self._selection_refresh_pending = False
+            self._start_background_view_refresh(interactive=True, selection_only=True)
             return
         # Load-driven refreshes stay on the adaptive throttle. The poll loop
         # will start the next one when the interval has elapsed.
@@ -542,16 +563,15 @@ class SpamCleanerApp:
         if model.get("sort_key") is not None:
             self.controller.sort_key = model["sort_key"]
         painted_senders = self._selected_sender_emails()
+        self._painted_folder = model.get("folder")
+        self._painted_account = model.get("account_key") or ""
         if painted_senders != list(model.get("sender_emails") or []):
-            # Selection at paint time wins. Reload messages off the Tk thread.
-            self._interactive_refresh_pending = True
-            messages = model["messages"]
-            status = model["status"]
+            # Do not paint messages for a selection the user has already left.
+            self._selection_refresh_pending = True
+            self._clear_message_pane()
         else:
-            messages = model["messages"]
-            status = model["status"]
-        self._paint_messages(messages)
-        self.status_var.set(status)
+            self._paint_messages(model["messages"])
+            self.status_var.set(model["status"])
         finished = time.monotonic()
         started_at = float(model.get("started") or started)
         self._last_refresh_duration = finished - started_at
@@ -592,7 +612,11 @@ class SpamCleanerApp:
             self._start_background_view_refresh(interactive=True)
         elif self._interactive_refresh_pending and not self._view_refresh_running:
             self._interactive_refresh_pending = False
+            self._selection_refresh_pending = False
             self._start_background_view_refresh(interactive=True)
+        elif self._selection_refresh_pending and not self._view_refresh_running:
+            self._selection_refresh_pending = False
+            self._start_background_view_refresh(interactive=True, selection_only=True)
         elif saw_refresh or self._view_refresh_pending:
             self._apply_view_refresh(force=False)
         self.root.after(80, self._poll_queue)
@@ -679,9 +703,32 @@ class SpamCleanerApp:
 
         self._run_background(work, "Connected")
 
+    def _clear_message_pane(self) -> None:
+        for item in self.message_tree.get_children():
+            self.message_tree.delete(item)
+
+    def _clear_panes(self) -> None:
+        self._suppress_sender_select = True
+        try:
+            for item in self.sender_tree.get_children():
+                self.sender_tree.delete(item)
+            self._clear_message_pane()
+            self._painted_selection = ()
+            self._painted_folder = None
+            self._painted_account = ""
+        finally:
+            self._suppress_sender_select = False
+
+    def _displayed_list_matches_folder(self) -> bool:
+        return (
+            self._painted_folder == self.controller.folder
+            and (self._painted_account or "") == (self.controller.account_key or "")
+        )
+
     def _on_folder_changed(self) -> None:
         self.controller.folder = self._current_folder()
         self._begin_view_generation()
+        self._clear_panes()
         self._start_background_view_refresh(interactive=True)
         if self.controller.backend and self.controller.indexed_count() == 0:
             self.load_more()
@@ -747,12 +794,15 @@ class SpamCleanerApp:
                         cancelled=self._cancel.is_set,
                         on_saved=saved,
                     )
-                # UIDVALIDITY is synced inside load_page before this check.
-                # A reconcile failure must not turn a successful load into an error.
-                self.controller.reconcile_missing_messages(
-                    cancelled=self._cancel.is_set,
-                    progress=self._progress,
-                )
+                # Reconcile only after the folder is fully indexed, and keep
+                # the budget short so repeated Refresh clicks stay responsive.
+                state = self.controller.sync_state()
+                if state and state.complete:
+                    self.controller.reconcile_missing_messages(
+                        cancelled=self._cancel.is_set,
+                        progress=self._progress,
+                        time_budget_s=1.0,
+                    )
 
         self._run_background(work, "Refreshed")
 
@@ -896,11 +946,26 @@ class SpamCleanerApp:
         if not self.controller.backend:
             messagebox.showinfo("Not connected", "Connect to a mailbox first.", parent=self.root)
             return
+        if not self._displayed_list_matches_folder():
+            messagebox.showinfo(
+                "Folder changed",
+                "Wait until the sender list for the current folder has finished loading, then delete.",
+                parent=self.root,
+            )
+            return
         senders = self._selected_sender_emails()
         if not senders:
             messagebox.showinfo(
                 "Select senders",
                 "Select one or more senders in the left pane. All Senders cannot be deleted in one step.",
+                parent=self.root,
+            )
+            return
+        if any(is_untrustworthy_address(sender) for sender in senders):
+            messagebox.showinfo(
+                "Sender address unavailable",
+                "One selected sender address could not be read reliably, so nothing will be deleted. "
+                "Quoted local parts that contain spaces or commas are also treated as unknown.",
                 parent=self.root,
             )
             return
