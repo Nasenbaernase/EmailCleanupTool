@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import threading
 import time
 from pathlib import Path
@@ -296,14 +297,14 @@ class SpamCleanerController:
         self,
         limit: int = 20000,
         cancelled: Optional[CancelFn] = None,
-        time_budget_s: float = 8.0,
+        time_budget_s: float = 1.0,
         progress: Optional[ProgressFn] = None,
     ) -> int:
         """Remove cached ids the server confirms are gone.
 
-        Bounded UID SEARCH windows walk the folder, with a time budget so one
-        Refresh can cover a large mailbox. Errors, unreadable replies, and
-        cancellation prune nothing and do not fail the surrounding refresh.
+        Bounded UID SEARCH windows walk the folder, with a short time budget.
+        Errors, unreadable replies, and cancellation prune nothing and do not
+        fail the surrounding refresh.
         """
         backend = self.backend
         searcher = getattr(backend, "search_uids_in_range", None)
@@ -317,11 +318,12 @@ class SpamCleanerController:
             if progress:
                 progress("Could not check for messages deleted elsewhere.", 0, None)
             return 0
-        ids = sorted(
-            (item for item in self.cache.known_ids(self.account_key, self.folder.value) if str(item).isdigit()),
-            key=lambda item: int(item),
+        uids = sorted(
+            int(item)
+            for item in self.cache.known_ids(self.account_key, self.folder.value)
+            if str(item).isdigit()
         )
-        if not ids:
+        if not uids:
             return 0
         deadline = time.monotonic() + max(0.0, float(time_budget_s))
         removed = 0
@@ -329,18 +331,19 @@ class SpamCleanerController:
         window_size = max(1, int(limit))
         start_after = self.cache.reconcile_after_uid(self.account_key, self.folder.value)
         wrapped = False
-        while time.monotonic() < deadline:
+        while uids and time.monotonic() < deadline:
             if cancelled and cancelled():
                 return removed
             after = self.cache.reconcile_after_uid(self.account_key, self.folder.value)
-            window = [item for item in ids if int(item) > after][:window_size]
+            start = bisect.bisect_right(uids, after)
+            window = uids[start : start + window_size]
             if not window:
                 if wrapped or after == 0:
                     break
                 self.cache.set_reconcile_after_uid(self.account_key, self.folder.value, 0)
                 wrapped = True
                 continue
-            low, high = int(window[0]), int(window[-1])
+            low, high = window[0], window[-1]
             try:
                 found = searcher(self.folder, low, high)
             except Exception:
@@ -349,18 +352,28 @@ class SpamCleanerController:
                 return removed
             if cancelled and cancelled():
                 return removed
-            found_ids = {str(uid) for uid in found}
-            missing = [item for item in window if item not in found_ids]
+            found_ids = set(found)
+            missing = [uid for uid in window if uid not in found_ids]
             if missing:
-                removed += self.cache.delete_messages(self.account_key, self.folder.value, missing)
-                ids = [item for item in ids if item not in set(missing)]
+                missing_ids = [str(uid) for uid in missing]
+                removed += self.cache.delete_messages(
+                    self.account_key, self.folder.value, missing_ids
+                )
+                missing_set = set(missing)
+                uids = [uid for uid in uids if uid not in missing_set]
             self.cache.set_reconcile_after_uid(self.account_key, self.folder.value, high)
             checked += len(window)
             if progress:
-                progress(f"Checked {checked} cached messages for deletions elsewhere...", checked, len(ids))
+                progress(
+                    f"Checked {checked} cached messages for deletions elsewhere...",
+                    checked,
+                    len(uids),
+                )
+            if not uids:
+                break
             if wrapped and high >= start_after:
                 break
-            if not wrapped and high >= int(ids[-1]):
+            if not wrapped and high >= uids[-1]:
                 break
         return removed
 

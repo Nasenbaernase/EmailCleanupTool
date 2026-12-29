@@ -130,7 +130,7 @@ class HeaderCache:
             self._ensure_search_column_locked()
             self._ensure_sync_columns_locked()
             self._normalize_cached_senders_locked()
-            self._drop_garbled_header_rows_locked()
+            self._migrate_garbled_senders_locked()
             self._backfill_search_fold_locked()
             self._ensure_indexes_locked()
             self._conn.commit()
@@ -206,42 +206,39 @@ class HeaderCache:
                 updates,
             )
 
-    def _drop_garbled_header_rows_locked(self) -> None:
-        """Remove rows whose sender was stored as U+FFFD and force a re-fetch.
+    def _migrate_garbled_senders_locked(self) -> None:
+        """One-time removal of sender addresses stored with U+FFFD.
 
-        Those addresses cannot be told apart, so they must not stay grouped
-        for deletion. The folder is marked incomplete so Refresh reloads them.
+        Display names and subjects can contain U+FFFD from a bad MIME
+        encoded-word. Those rows stay. Only an untrustworthy sender address
+        is dropped, and only once per cache file.
         """
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if version >= 2:
+            return
         rows = self._conn.execute(
             """
             SELECT DISTINCT account_key, folder FROM messages
             WHERE instr(sender_email, ?) > 0
-               OR instr(display_name, ?) > 0
-               OR instr(subject, ?) > 0
             """,
-            ("\ufffd", "\ufffd", "\ufffd"),
+            ("\ufffd",),
         ).fetchall()
-        if not rows:
-            return
-        self._conn.execute(
-            """
-            DELETE FROM messages
-            WHERE instr(sender_email, ?) > 0
-               OR instr(display_name, ?) > 0
-               OR instr(subject, ?) > 0
-            """,
-            ("\ufffd", "\ufffd", "\ufffd"),
-        )
-        for row in rows:
+        if rows:
             self._conn.execute(
-                """
-                UPDATE sync_state
-                SET complete=0, oldest_uid='', cursor=''
-                WHERE account_key=? AND folder=?
-                """,
-                (row["account_key"], row["folder"]),
+                "DELETE FROM messages WHERE instr(sender_email, ?) > 0",
+                ("\ufffd",),
             )
-            self._known_ids.pop((row["account_key"], row["folder"]), None)
+            for row in rows:
+                self._conn.execute(
+                    """
+                    UPDATE sync_state
+                    SET complete=0, oldest_uid='', cursor=''
+                    WHERE account_key=? AND folder=?
+                    """,
+                    (row["account_key"], row["folder"]),
+                )
+                self._known_ids.pop((row["account_key"], row["folder"]), None)
+        self._conn.execute("PRAGMA user_version=2")
 
     def _backfill_search_fold_locked(self) -> None:
         rows = self._conn.execute(

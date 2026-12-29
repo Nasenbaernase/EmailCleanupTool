@@ -205,6 +205,8 @@ def parse_header_bytes(header_bytes: bytes) -> dict[str, str]:
     unfolded = text.replace("\r\n", "\n").replace("\r", "\n")
     lines: list[str] = []
     for line in unfolded.split("\n"):
+        if line == "":
+            break
         if line[:1] in {" ", "\t"} and lines:
             lines[-1] += " " + line.strip()
         else:
@@ -712,6 +714,50 @@ class ImapBackend(SpamBackend):
 
         return list(self._with_reconnect(_do_search) or [])
 
+    def _uid_search_from(self, sender_email: str) -> list[int]:
+        """SEARCH FROM, using a UTF-8 literal when the address is not ASCII."""
+        address = (sender_email or "").strip()
+        if address.isascii():
+            return self._uid_search(imap_from_search(address))
+
+        def _do_search():
+            client = self._client()
+            try:
+                client.literal = address.encode("utf-8")
+                typ, data = client.uid("SEARCH", "CHARSET", "UTF-8", "FROM")
+            except UnicodeEncodeError as exc:
+                raise BackendError(
+                    "This IMAP server cannot search for that internationalized sender. "
+                    "Delete only the already loaded messages from that sender."
+                ) from exc
+            except Exception as exc:
+                if self._is_disconnect_error(exc):
+                    raise
+                raise BackendError(
+                    "This IMAP server cannot search for that internationalized sender. "
+                    "Delete only the already loaded messages from that sender."
+                ) from exc
+            if typ != "OK" or data is None:
+                raise BackendError(
+                    "This IMAP server cannot search for that internationalized sender. "
+                    "Delete only the already loaded messages from that sender."
+                )
+            if not data or data[0] is None:
+                return []
+            raw = data[0]
+            try:
+                text = raw.decode("ascii") if isinstance(raw, bytes) else str(raw)
+            except UnicodeDecodeError as exc:
+                raise BackendError("IMAP UID SEARCH returned an unreadable response.") from exc
+            found: list[int] = []
+            for token in text.split():
+                if not token.isdigit():
+                    raise BackendError("IMAP UID SEARCH returned an unreadable response.")
+                found.append(int(token))
+            return found
+
+        return list(self._with_reconnect(_do_search) or [])
+
     def _cached_uids(self, mailbox: str, criteria: str) -> list[int]:
         key = f"{mailbox}|{criteria}"
         cached = self._uid_cache.get(key)
@@ -1134,7 +1180,7 @@ class ImapBackend(SpamBackend):
         cache_key = (mailbox, (sender_email or "").strip().lower())
         cached = self._sender_uid_cache.get(cache_key)
         if cached is None:
-            candidates = self._uid_search(imap_from_search(sender_email))
+            candidates = self._uid_search_from(sender_email)
             cached, complete_scan = self._uids_with_exact_sender(
                 candidates, sender_email, cancelled=cancelled
             )
@@ -1340,6 +1386,10 @@ class ImapBackend(SpamBackend):
         if self.is_gmail_account():
             # Gmail IMAP: expunging a label folder often only archives the mail.
             # Move to Trash, then expunge from Trash so All Mail does not keep a copy.
+            if not self._has_capability("UIDPLUS"):
+                raise BackendError(
+                    "Gmail permanent delete needs UIDPLUS to expunge the messages from Trash."
+                )
             gm_ids = self._gm_msgids(mailbox, uids)
             self._move_to_trash(mailbox, trash, uids)
             self._select(trash)
