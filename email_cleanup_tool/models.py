@@ -165,6 +165,7 @@ class ResolvedDelete:
     folder: FolderId
     account_key: str
     uidvalidity: str = ""
+    backend: object = None
 
 
 @dataclass

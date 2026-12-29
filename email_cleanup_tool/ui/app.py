@@ -914,10 +914,16 @@ class SpamCleanerApp:
         if cached is not None:
             self._set_preview_body(cached)
             return
-        self._set_preview_body("Waiting for the mailbox connection…")
+        busy = bool(getattr(backend, "connection_busy", lambda: False)())
+        self._set_preview_body(
+            "Waiting for the mailbox connection…" if busy else "Loading message…"
+        )
 
         def work() -> None:
-            body = self.controller.get_message_body(msg_id, folder=folder, backend=backend)
+            try:
+                body = self.controller.get_message_body(msg_id, folder=folder, backend=backend)
+            except Exception as exc:
+                body = f"Could not load this message. {exc}"
             self._body_cache[cache_key] = body
             self.root.after(0, lambda: self._apply_loaded_body(cache_key, msg_id, body))
 
@@ -1050,11 +1056,23 @@ class SpamCleanerApp:
 
     def _on_close(self) -> None:
         self._cancel.set()
-        try:
-            self.controller.close()
-        except Exception:
-            pass
+        backend = self.controller.backend
+        self.controller.backend = None
+        cache = self.controller.cache
         self.root.destroy()
+
+        def closer() -> None:
+            if backend is not None:
+                try:
+                    backend.disconnect()
+                except Exception:
+                    pass
+            try:
+                cache.close()
+            except Exception:
+                pass
+
+        threading.Thread(target=closer, daemon=True).start()
 
 
 def launch_app() -> None:

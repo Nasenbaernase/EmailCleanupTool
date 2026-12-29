@@ -64,6 +64,10 @@ class GmailImapOAuthBackend(ImapBackend):
             self.email_address = self._email
 
     def connect(self) -> None:
+        with self._conn_lock:
+            self._connect_locked()
+
+    def _connect_locked(self) -> None:
         if self._token_provider is None and not self.credentials_path and self._creds is None:
             raise BackendError(
                 "Choose a Desktop OAuth credentials.json file. "

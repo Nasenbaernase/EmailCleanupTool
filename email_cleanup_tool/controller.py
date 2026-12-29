@@ -35,6 +35,13 @@ def _fold_text(value: Optional[str]) -> str:
     return " ".join((value or "").split()).casefold()
 
 
+def _sender_is_stale_parse(sender: Optional[str]) -> bool:
+    from .headers import UNKNOWN_SENDER, is_valid_mailbox
+
+    text = sender or ""
+    return (not text) or text == UNKNOWN_SENDER or "\ufffd" in text or not is_valid_mailbox(text)
+
+
 def _headers_agree(local: SpamMessage, remote: SpamMessage) -> bool:
     """Compare cached and server headers, tolerating formatting differences.
 
@@ -47,6 +54,10 @@ def _headers_agree(local: SpamMessage, remote: SpamMessage) -> bool:
     if local.date and remote.date and abs(local.timestamp - remote.timestamp) > 1:
         return False
     if _fold_text(local.sender_email) != _fold_text(remote.sender_email):
+        # Size and date already match. An old garbled or invalid cached sender
+        # is a parser difference, not proof that the folder was renumbered.
+        if _sender_is_stale_parse(local.sender_email):
+            return True
         return False
     local_subject = _fold_text(local.subject)
     remote_subject = _fold_text(remote.subject)
@@ -639,7 +650,7 @@ class SpamCleanerController:
         uidvalidity = self.cache.get_sync_state(account_key, chosen.value).uidvalidity
         if scope is DeleteScope.LOADED:
             ids = self.cache.message_ids_for_senders(account_key, chosen.value, sender_emails)
-            return ResolvedDelete(ids, chosen, account_key, uidvalidity)
+            return ResolvedDelete(ids, chosen, account_key, uidvalidity, active)
         self._require_matching_uidvalidity(active, chosen, account_key)
         clearer = getattr(active, "clear_sender_uid_cache", None)
         if callable(clearer):
@@ -654,7 +665,7 @@ class SpamCleanerController:
         finally:
             if callable(clearer):
                 clearer()
-        return ResolvedDelete(list(dict.fromkeys(ids)), chosen, account_key, uidvalidity)
+        return ResolvedDelete(list(dict.fromkeys(ids)), chosen, account_key, uidvalidity, active)
 
     def delete_messages(
         self,
@@ -667,8 +678,10 @@ class SpamCleanerController:
         if isinstance(msg_ids, ResolvedDelete):
             resolved = msg_ids
             msg_ids = resolved.ids
+        captured = resolved.backend if resolved is not None else None
         backend, account_key, folder = self._operation_context(
-            resolved.folder if resolved else None
+            resolved.folder if resolved else None,
+            captured if captured is not None else None,
         )
         if resolved and (
             resolved.account_key != account_key or resolved.folder != folder

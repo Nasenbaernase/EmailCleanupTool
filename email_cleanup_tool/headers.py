@@ -96,49 +96,146 @@ def normalize_email(address: Optional[str]) -> str:
     return f"{local.lower()}@{domain.strip().lower()}"
 
 
-def _bracketed_mailbox(raw: str) -> str:
-    """Return the last angle-bracket mailbox, ignoring address-like display names."""
-    start = raw.find("<")
-    end = raw.find(">", start + 1) if start >= 0 else -1
-    if start < 0 or end <= start:
-        return ""
-    normalized = normalize_email(raw[start + 1 : end])
-    return normalized if is_valid_mailbox(normalized) else ""
+def _skip_quoted(text: str, index: int) -> int:
+    index += 1
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+            continue
+        if text[index] == '"':
+            return index + 1
+        index += 1
+    return -1
+
+
+def _skip_comment(text: str, index: int) -> int:
+    depth = 0
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+            continue
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return -1
+
+
+def _mailboxes_from_header(raw: str) -> Optional[list[tuple[str, str]]]:
+    """Return (display, mailbox) pairs, ignoring quotes and comments.
+
+    None means the header structure is ambiguous or malformed.
+    """
+    found: list[tuple[str, str]] = []
+    index = 0
+    segment_start = 0
+    length = len(raw)
+    while index < length:
+        char = raw[index]
+        if char == '"':
+            nxt = _skip_quoted(raw, index)
+            if nxt < 0:
+                return None
+            index = nxt
+            continue
+        if char == "(":
+            nxt = _skip_comment(raw, index)
+            if nxt < 0:
+                return None
+            index = nxt
+            continue
+        if char == "<":
+            end = raw.find(">", index + 1)
+            if end < 0:
+                return None
+            inner = raw[index + 1 : end]
+            if "<" in inner or ">" in inner:
+                return None
+            mailbox = normalize_email(inner)
+            if not is_valid_mailbox(mailbox):
+                return None
+            display = raw[segment_start:index].strip().strip('"').strip()
+            found.append((display, mailbox))
+            index = end + 1
+            segment_start = index
+            continue
+        if char == ",":
+            segment = raw[segment_start:index].strip()
+            if segment and "<" not in segment:
+                bare = _bare_mailbox(segment)
+                if bare:
+                    found.append(("", bare))
+                elif segment:
+                    return None
+            segment_start = index + 1
+        index += 1
+    tail = raw[segment_start:].strip()
+    if tail and not found:
+        bare = _bare_mailbox(tail)
+        if not bare:
+            return None
+        found.append(("", bare))
+    elif tail and "<" not in tail and "(" not in tail:
+        bare = _bare_mailbox(tail)
+        if bare:
+            found.append(("", bare))
+    return found
+
+
+def _bare_mailbox(segment: str) -> str:
+    cleaned = segment.strip()
+    # Drop comments before judging a bare address.
+    out = []
+    index = 0
+    while index < len(cleaned):
+        if cleaned[index] == "(":
+            nxt = _skip_comment(cleaned, index)
+            if nxt < 0:
+                return ""
+            index = nxt
+            continue
+        if cleaned[index] == '"':
+            return ""
+        out.append(cleaned[index])
+        index += 1
+    mailbox = normalize_email("".join(out).strip())
+    return mailbox if is_valid_mailbox(mailbox) else ""
 
 
 def parse_from_header(from_header: Optional[str]) -> tuple[str, str]:
     """Return (display_name, normalized_email) from a raw From header.
 
-    Address structure is parsed before MIME display-name decoding so an
-    encoded-word cannot spoof the mailbox. The first valid address wins.
-    Anything without a trustworthy local@domain becomes ``(unknown sender)``.
+    Quoted strings and comments are skipped so a display name or comment
+    cannot choose the sender. The first real mailbox wins. Malformed or
+    ambiguous structure becomes ``(unknown sender)``.
     """
     raw = (from_header or "").strip()
     if not raw:
         return "", UNKNOWN_SENDER
-    chosen_name = ""
-    chosen_addr = ""
-    # Prefer the bracketed addr-spec. A display name must never choose the sender,
-    # including on older Python releases whose getaddresses is not strict.
-    bracket = _bracketed_mailbox(raw)
-    if bracket:
-        chosen_addr = bracket
-        chosen_name = raw[: raw.rfind("<")].strip().strip('"')
-    else:
-        for name, addr in getaddresses([raw]):
-            normalized = normalize_email(addr)
-            if is_valid_mailbox(normalized):
-                chosen_name = name
-                chosen_addr = normalized
-                break
-        if not chosen_addr:
-            _ignored, addr = parseaddr(raw)
-            normalized = normalize_email(addr or raw)
-            if is_valid_mailbox(normalized):
-                chosen_addr = normalized
+    parsed = _mailboxes_from_header(raw)
+    if not parsed:
+        return decode_mime_header(raw), UNKNOWN_SENDER
+    # Prefer strict getaddresses when this Python provides it, but never let
+    # it override a mailbox found outside quotes and comments.
+    getter = getattr(__import__("email.utils", fromlist=["getaddresses"]), "getaddresses")
+    try:
+        strict_pairs = getter([raw], strict=True)
+    except TypeError:
+        strict_pairs = None
+    chosen_name, chosen_addr = parsed[0]
+    if strict_pairs:
+        strict_addrs = [
+            normalize_email(addr)
+            for _name, addr in strict_pairs
+            if is_valid_mailbox(normalize_email(addr))
+        ]
+        if strict_addrs and chosen_addr not in strict_addrs and len(parsed) == 1:
+            # Strict parsing disagrees with the structural parse.
+            return decode_mime_header(chosen_name), UNKNOWN_SENDER
     display_name = decode_mime_header(chosen_name).strip().strip('"')
-    if not display_name and not chosen_addr:
-        display_name = decode_mime_header(raw)
     if not chosen_addr or is_untrustworthy_address(chosen_addr):
         return display_name, UNKNOWN_SENDER
     return display_name, chosen_addr
