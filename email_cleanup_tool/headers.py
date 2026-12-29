@@ -124,6 +124,38 @@ def _skip_comment(text: str, index: int) -> int:
     return -1
 
 
+def _entry_has_bracketed_mailbox(raw: str, start: int) -> bool:
+    """True when this comma-separated entry later has a real angle-bracket mailbox."""
+    index = start
+    length = len(raw)
+    while index < length:
+        char = raw[index]
+        if char == '"':
+            nxt = _skip_quoted(raw, index)
+            if nxt < 0:
+                return False
+            index = nxt
+            continue
+        if char == "(":
+            nxt = _skip_comment(raw, index)
+            if nxt < 0:
+                return False
+            index = nxt
+            continue
+        if char == ",":
+            return False
+        if char == "<":
+            end = raw.find(">", index + 1)
+            if end < 0:
+                return False
+            inner = raw[index + 1 : end]
+            if "<" in inner or ">" in inner:
+                return False
+            return is_valid_mailbox(normalize_email(inner))
+        index += 1
+    return False
+
+
 def _mailboxes_from_header(raw: str) -> Optional[list[tuple[str, str]]]:
     """Return (display, mailbox) pairs, ignoring quotes and comments.
 
@@ -167,10 +199,16 @@ def _mailboxes_from_header(raw: str) -> Optional[list[tuple[str, str]]]:
             if segment and "<" not in segment:
                 bare = _bare_mailbox(segment)
                 if bare:
+                    # A real bare mailbox before the comma is its own address.
                     found.append(("", bare))
-                elif segment:
+                    segment_start = index + 1
+                elif _entry_has_bracketed_mailbox(raw, index + 1):
+                    # "ACME, Inc. <news@acme.com>" keeps the comma in the display name.
+                    pass
+                else:
                     return None
-            segment_start = index + 1
+            else:
+                segment_start = index + 1
         index += 1
     tail = raw[segment_start:].strip()
     if tail and not found:

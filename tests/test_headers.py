@@ -111,6 +111,38 @@ def test_from_parser_ignores_quotes_comments_and_rejects_malformed_headers():
     assert unclosed == "(unknown sender)"
 
 
+def test_comma_in_display_name_keeps_the_bracketed_mailbox():
+    name, addr = parse_from_header("ACME, Inc. <news@acme.com>")
+    assert addr == "news@acme.com"
+    assert name == "ACME, Inc."
+    name_jr, addr_jr = parse_from_header("Bob Smith, Jr. <bob@x.com>")
+    assert addr_jr == "bob@x.com"
+    assert name_jr == "Bob Smith, Jr."
+    name_doe, addr_doe = parse_from_header("Doe, Bob <bob@x.com>")
+    assert addr_doe == "bob@x.com"
+    assert name_doe == "Doe, Bob"
+    _name_plain, plain = parse_from_header("ACME, Inc.")
+    assert plain == "(unknown sender)"
+
+
+def test_comma_separated_mailboxes_and_spoofing_attempts():
+    name, addr = parse_from_header("Alice <alice@example.com>, Bob <bob@example.com>")
+    assert addr == "alice@example.com"
+    assert name == "Alice"
+    name_q, quoted = parse_from_header('"x, y" <real@z.com>')
+    assert quoted == "real@z.com"
+    assert name_q == "x, y"
+    _name_two, two = parse_from_header("evil, <bank@bank.com> <evil@evil.com>")
+    assert two == "bank@bank.com"
+    _name_bare, bare = parse_from_header("bank@bank.com, Name <evil@evil.com>")
+    assert bare == "bank@bank.com"
+    name_c, commented = parse_from_header("Name (ACME, Inc. <x@y.com>) <news@acme.com>")
+    assert commented == "news@acme.com"
+    assert "ACME" in name_c or name_c.startswith("Name")
+    _name_comment_only, comment_only = parse_from_header("real@z.com (comment, <x@y.com>)")
+    assert comment_only == "real@z.com"
+
+
 def test_encoded_display_name_cannot_spoof_the_mailbox():
     raw = "=?UTF-8?B?QWxpY2UgPGFsaWNlQGV4YW1wbGUuY29tPg==?= <evil@example.com>"
     _name, addr = parse_from_header(raw)

@@ -710,5 +710,18 @@ python3 -m pytest --override-ini addopts= -q
 
 Python 3.12.3, where `RLock.locked()` is unavailable. Result: **176 passed**.
 
+## Comma display names in From headers (2026-12-29)
 
+The owner approved a small From-parser fix on PR #4. PR #3 was not modified.
 
+### Finding and fix
+
+`_mailboxes_from_header` treated a comma after plain text as a malformed address list, so `ACME, Inc. <news@acme.com>`, `Bob Smith, Jr. <bob@x.com>`, and `Doe, Bob <bob@x.com>` became `(unknown sender)`. A comma now stays in the display name when a real angle-bracketed mailbox follows in the same entry. The sender still comes only from that bracketed mailbox outside quotes and comments. A valid bare mailbox before a comma is still its own address. If no bracketed mailbox follows, the header stays unknown. The strict `getaddresses` cross-check still accepts these display names on Python versions that provide it.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **178 passed**.
