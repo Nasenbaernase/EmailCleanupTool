@@ -347,5 +347,11 @@ class FakeIMAP:
             return "NO", [b"MOVE not supported"]
         self._copy(args)
         self._store((args[0], "+FLAGS", r"(\Deleted)"))
-        self.expunge()
-        return "OK", [b"MOVE"]
+        self.messages = [
+            m
+            for m in self.messages
+            if not (m.folder == self._folder_key() and getattr(m, "deleted", False))
+        ]
+        self._rebuild_index()
+        # Real imaplib can leave unrelated FETCH text in the MOVE data.
+        return "OK", [b"1 (UID 5 FLAGS (\\Seen))", b"MOVE"]

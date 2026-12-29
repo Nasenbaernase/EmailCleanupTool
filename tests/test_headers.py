@@ -97,6 +97,20 @@ def test_one_latin1_subject_does_not_change_utf8_from():
     assert "caf" in headers["subject"]
 
 
+def test_from_parser_ignores_quotes_comments_and_rejects_malformed_headers():
+    _name, quoted = parse_from_header('"<x@y.com>" <real@z.com>')
+    assert quoted == "real@z.com"
+    _name_c, commented = parse_from_header("real@z.com (comment <x@y.com>)")
+    assert commented == "real@z.com"
+    name_m, multi = parse_from_header("Alice <alice@example.com>, Bob <bob@example.com>")
+    assert multi == "alice@example.com"
+    assert name_m == "Alice"
+    _name_bad, malformed = parse_from_header('Alice <alice@example.com')
+    assert malformed == "(unknown sender)"
+    _name_q, unclosed = parse_from_header('"Alice <alice@example.com>')
+    assert unclosed == "(unknown sender)"
+
+
 def test_encoded_display_name_cannot_spoof_the_mailbox():
     raw = "=?UTF-8?B?QWxpY2UgPGFsaWNlQGV4YW1wbGUuY29tPg==?= <evil@example.com>"
     _name, addr = parse_from_header(raw)

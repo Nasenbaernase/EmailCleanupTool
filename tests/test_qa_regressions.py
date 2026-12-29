@@ -779,6 +779,97 @@ def test_load_page_keeps_writing_to_the_folder_it_started_in(controller):
     backend.disconnect()
 
 
+def test_leftover_move_data_does_not_expunge_unrelated_trash_uids():
+    fake = FakeIMAP(
+        [_imap_msg(1, "S <s@example.com>")]
+        + [
+            FakeImapMessage(
+                5,
+                "Other <o@example.com>",
+                "Trash 5",
+                "Sat, 20 Dec 2026 10:00:00 +0000",
+                100,
+                "b",
+                9005,
+                "TRASH",
+            )
+        ]
+    )
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.gmail.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    result = backend.delete_ids(FolderId.SPAM, ["1"], DeleteMode.PERMANENT)
+    assert result.deleted == 1
+    trash_left = [m.uid for m in fake.messages if m.folder == "TRASH" and m.gm_msgid == 9005]
+    assert trash_left == [5]
+    backend.disconnect()
+
+
+def test_gmail_delete_reports_when_trash_expunge_fails():
+    fake = FakeIMAP([_imap_msg(1, "S <s@example.com>")])
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.gmail.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("trash lookup failed")
+
+    backend._trash_uids_for_gmids = boom  # type: ignore[method-assign]
+    result = backend.delete_ids(FolderId.SPAM, ["1"], DeleteMode.PERMANENT)
+    assert result.deleted == 0
+    assert result.moved_ids == ["1"]
+    assert any("moved to Trash" in err for err in result.errors)
+    backend.disconnect()
+
+
+def test_legacy_compare_keeps_cache_when_old_sender_was_garbled(controller):
+    fake = FakeIMAP([_imap_msg(1, "Jose <josé@example.com>")])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.load_page(resume=False)
+    with controller.cache._lock:
+        controller.cache._conn.execute(
+            "UPDATE messages SET sender_email=? WHERE msg_id='1'",
+            ("jos\ufffd@example.com",),
+        )
+        controller.cache._conn.execute(
+            "UPDATE sync_state SET uidvalidity='' WHERE account_key=? AND folder=?",
+            (controller.account_key, "SPAM"),
+        )
+        controller.cache._conn.commit()
+    controller.cache._known_ids.clear()
+    controller.load_page(resume=True)
+    assert controller.indexed_count() == 1
+    backend.disconnect()
+
+
+def test_delete_uses_backend_captured_at_resolve(controller):
+    fake = FakeIMAP([_imap_msg(1, "S <s@example.com>")])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.load_page(resume=False)
+    resolved = controller.resolve_delete_ids(["s@example.com"], DeleteScope.LOADED)
+    other = FakeIMAP([_imap_msg(1, "K <keep@example.com>")])
+    other_backend = _backend(other)
+    controller.backend = other_backend
+    result = controller.delete_messages(resolved, DeleteMode.TRASH)
+    assert result.deleted == 1
+    assert any(m.folder == "TRASH" and m.from_header.endswith("<s@example.com>") for m in fake.messages)
+    assert not any(m.folder == "TRASH" for m in other.messages)
+    backend.disconnect()
+    other_backend.disconnect()
+
+
 def test_preview_during_delete_does_not_expunge_the_wrong_mailbox():
     fake = FakeIMAP(
         [_imap_msg(1, "S <s@example.com>")]

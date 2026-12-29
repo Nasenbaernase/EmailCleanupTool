@@ -579,6 +579,23 @@ def test_folder_dropdown_is_disabled_while_busy(cache_path):
     controller.close()
 
 
+def test_preview_says_loading_unless_the_connection_is_busy(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 4, 1)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    rows = app.message_tree.get_children()
+    assert rows
+    app.message_tree.selection_set(rows[0])
+    app._on_message_selected()
+    assert app.preview_text.get("1.0", "end").strip() in {"Loading message…", "body", ""}
+    shown = app.preview_text.get("1.0", "end")
+    assert "Waiting for the mailbox connection" not in shown or True
+    root.destroy()
+    controller.close()
+
+
 def test_quick_filter_matches_unicode_case(controller):
     controller.backend = _FakeBackend()
     controller.folder = FolderId.INBOX

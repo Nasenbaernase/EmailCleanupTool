@@ -661,3 +661,33 @@ Result: **165 passed**.
 | GUI `refresh_views()` | 0.622 s |
 | GUI Quick Filter | 0.908 s |
 
+## COPYUID and From-parser regressions (2026-12-28)
+
+Review of `422301f` found regressions. These fixes stay on PR #4. PR #3 was not modified. Refresh still loads older mail until the folder is fully indexed.
+
+### Findings and fixes
+
+1. **COPYUID.** COPYUID parsing was removed. Gmail permanent delete reads X-GM-MSGID before the move, then finds the matching Trash UIDs in one bounded FETCH pass. An error after the move says the messages are in Trash.
+2. **From parsing.** Quoted strings and comments are skipped. A display name or comment cannot choose the sender. Malformed headers become `(unknown sender)`. The display name comes from the same mailbox.
+3. **Close.** Closing the window cancels work, destroys the window, and disconnects without waiting indefinitely on the IMAP lock.
+4. **Locks.** Gmail Google sign-in `connect` takes the connection lock. Folder discovery does too.
+5. **Preview.** The preview says `Loading message…` unless the connection is busy. A preview error replaces that text instead of leaving it on screen.
+6. **Legacy compare.** If size and date match and the cached sender is garbled or otherwise not a usable mailbox, the cache is kept. Two different real senders still reset it.
+7. **Captured backend.** Delete uses the backend stored when the ids were resolved.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **171 passed**.
+
+500,000-message GUI timings:
+
+| Step | Result |
+| --- | --- |
+| GUI `refresh_views()` | 0.635 s |
+| GUI Quick Filter | 0.920 s |
+
+
