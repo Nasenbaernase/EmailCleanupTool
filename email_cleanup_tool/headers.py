@@ -70,7 +70,7 @@ def is_valid_mailbox(address: Optional[str]) -> bool:
     if text.count("@") != 1 or " " in text or "," in text:
         return False
     local, _, domain = text.partition("@")
-    if not local or not domain or "." not in domain:
+    if not local or not domain:
         return False
     if domain.startswith(".") or domain.endswith(".") or ".." in domain:
         return False
@@ -96,6 +96,16 @@ def normalize_email(address: Optional[str]) -> str:
     return f"{local.lower()}@{domain.strip().lower()}"
 
 
+def _bracketed_mailbox(raw: str) -> str:
+    """Return the last angle-bracket mailbox, ignoring address-like display names."""
+    start = raw.find("<")
+    end = raw.find(">", start + 1) if start >= 0 else -1
+    if start < 0 or end <= start:
+        return ""
+    normalized = normalize_email(raw[start + 1 : end])
+    return normalized if is_valid_mailbox(normalized) else ""
+
+
 def parse_from_header(from_header: Optional[str]) -> tuple[str, str]:
     """Return (display_name, normalized_email) from a raw From header.
 
@@ -108,17 +118,24 @@ def parse_from_header(from_header: Optional[str]) -> tuple[str, str]:
         return "", UNKNOWN_SENDER
     chosen_name = ""
     chosen_addr = ""
-    for name, addr in getaddresses([raw]):
-        normalized = normalize_email(addr)
-        if is_valid_mailbox(normalized):
-            chosen_name = name
-            chosen_addr = normalized
-            break
-    if not chosen_addr:
-        _ignored, addr = parseaddr(raw)
-        normalized = normalize_email(addr or raw)
-        if is_valid_mailbox(normalized):
-            chosen_addr = normalized
+    # Prefer the bracketed addr-spec. A display name must never choose the sender,
+    # including on older Python releases whose getaddresses is not strict.
+    bracket = _bracketed_mailbox(raw)
+    if bracket:
+        chosen_addr = bracket
+        chosen_name = raw[: raw.rfind("<")].strip().strip('"')
+    else:
+        for name, addr in getaddresses([raw]):
+            normalized = normalize_email(addr)
+            if is_valid_mailbox(normalized):
+                chosen_name = name
+                chosen_addr = normalized
+                break
+        if not chosen_addr:
+            _ignored, addr = parseaddr(raw)
+            normalized = normalize_email(addr or raw)
+            if is_valid_mailbox(normalized):
+                chosen_addr = normalized
     display_name = decode_mime_header(chosen_name).strip().strip('"')
     if not display_name and not chosen_addr:
         display_name = decode_mime_header(raw)

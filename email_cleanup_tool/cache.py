@@ -131,6 +131,7 @@ class HeaderCache:
             self._ensure_sync_columns_locked()
             self._normalize_cached_senders_locked()
             self._migrate_garbled_senders_locked()
+            self._migrate_stale_senders_locked()
             self._backfill_search_fold_locked()
             self._ensure_indexes_locked()
             self._conn.commit()
@@ -239,6 +240,32 @@ class HeaderCache:
                 )
                 self._known_ids.pop((row["account_key"], row["folder"]), None)
         self._conn.execute("PRAGMA user_version=2")
+
+    def _migrate_stale_senders_locked(self) -> None:
+        """One-time rewrite of sender values that are not usable mailboxes."""
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if version >= 3:
+            return
+        from .headers import UNKNOWN_SENDER, is_valid_mailbox, normalize_email
+
+        rows = self._conn.execute(
+            "SELECT DISTINCT sender_email FROM messages"
+        ).fetchall()
+        updates = []
+        for row in rows:
+            sender = row["sender_email"] or ""
+            if sender == UNKNOWN_SENDER or is_valid_mailbox(sender):
+                normalized = normalize_email(sender) if sender != UNKNOWN_SENDER else sender
+                if normalized and normalized != sender and is_valid_mailbox(normalized):
+                    updates.append((normalized, sender))
+                continue
+            updates.append((UNKNOWN_SENDER, sender))
+        for new, old in updates:
+            self._conn.execute(
+                "UPDATE messages SET sender_email=?, search_fold='' WHERE sender_email=?",
+                (new, old),
+            )
+        self._conn.execute("PRAGMA user_version=3")
 
     def _backfill_search_fold_locked(self) -> None:
         rows = self._conn.execute(

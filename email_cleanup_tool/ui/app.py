@@ -119,15 +119,15 @@ class SpamCleanerApp:
         self.delete_mode.pack(side="left")
 
         ttk.Label(bar, text="Folder:", style="Toolbar.TLabel").pack(side="left", padx=(10, 4))
-        folder = ttk.Combobox(
+        self.folder_combo = ttk.Combobox(
             bar,
             textvariable=self.folder_var,
             values=("Inbox", "Spam"),
             state="readonly",
             width=8,
         )
-        folder.pack(side="left")
-        folder.bind("<<ComboboxSelected>>", lambda _e: self._on_folder_changed())
+        self.folder_combo.pack(side="left")
+        self.folder_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_folder_changed())
 
         ttk.Label(bar, text="Headers:", style="Toolbar.TLabel").pack(side="left", padx=(10, 4))
         self.page_size_entry = ttk.Entry(bar, textvariable=self.page_size_var, width=7)
@@ -299,6 +299,8 @@ class SpamCleanerApp:
         ):
             button.configure(state=state)
         self.btn_stop.configure(state="normal" if busy else "disabled")
+        if hasattr(self, "folder_combo"):
+            self.folder_combo.configure(state="disabled" if busy else "readonly")
 
     def _update_status(self) -> None:
         selected = self._selected_sender_emails()
@@ -726,6 +728,9 @@ class SpamCleanerApp:
         )
 
     def _on_folder_changed(self) -> None:
+        if self._busy:
+            self.folder_var.set(self.controller.folder.label)
+            return
         self.controller.folder = self._current_folder()
         self._begin_view_generation()
         self._clear_panes()
@@ -899,20 +904,30 @@ class SpamCleanerApp:
         self.preview_from.configure(text=f"From: {from_label}")
         self.preview_date.configure(text=f"Date: {date_label}")
         self.preview_size.configure(text=f"Size: {size_label}")
-        cached = self._body_cache.get(msg_id)
+        folder = self.controller.folder
+        account = self.controller.account_key
+        backend = self.controller.backend
+        state = self.controller.cache.get_sync_state(account, folder.value) if account else None
+        uidvalidity = state.uidvalidity if state else ""
+        cache_key = (account, folder.value, uidvalidity, msg_id)
+        cached = self._body_cache.get(cache_key)
         if cached is not None:
             self._set_preview_body(cached)
             return
-        self._set_preview_body("Loading message…")
+        self._set_preview_body("Waiting for the mailbox connection…")
 
         def work() -> None:
-            body = self.controller.get_message_body(msg_id)
-            self._body_cache[msg_id] = body
-            self.root.after(0, lambda: self._apply_loaded_body(msg_id, body))
+            body = self.controller.get_message_body(msg_id, folder=folder, backend=backend)
+            self._body_cache[cache_key] = body
+            self.root.after(0, lambda: self._apply_loaded_body(cache_key, msg_id, body))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_loaded_body(self, msg_id: str, body: str) -> None:
+    def _apply_loaded_body(self, cache_key, msg_id: str, body: str) -> None:
+        folder = self.controller.folder
+        account = self.controller.account_key
+        if cache_key[0] != account or cache_key[1] != folder.value:
+            return
         if self._selected_message_id == msg_id:
             self._set_preview_body(body or "(empty message)")
 
@@ -970,14 +985,17 @@ class SpamCleanerApp:
             )
             return
         mode = self._current_delete_mode()
-        loaded_ids = self.controller.loaded_ids_for_senders(senders)
-        loaded_bytes = self.controller.size_for_ids(loaded_ids)
+        folder = self.controller.folder
+        backend = self.controller.backend
+        account = self.controller.account_key
+        loaded_ids = self.controller.cache.message_ids_for_senders(account, folder.value, senders)
+        loaded_bytes = self.controller.cache.total_size_bytes(account, folder.value, msg_ids=loaded_ids)
         dialog = DeleteConfirmDialog(
             self.root,
             senders=senders,
             loaded_count=len(loaded_ids),
             loaded_bytes=loaded_bytes,
-            folder_label=self.controller.folder.label,
+            folder_label=folder.label,
             mode=mode,
         )
         self.root.wait_window(dialog)
@@ -986,13 +1004,18 @@ class SpamCleanerApp:
         scope = dialog.result
 
         def work() -> None:
-            ids = self.controller.resolve_delete_ids(
+            resolved = self.controller.resolve_delete_ids(
                 senders,
                 scope,
                 progress=self._progress,
                 cancelled=self._cancel.is_set,
+                folder=folder,
+                backend=backend,
             )
-            size_bytes = self.controller.size_for_ids(ids)
+            ids = resolved.ids
+            size_bytes = self.controller.cache.total_size_bytes(
+                resolved.account_key, resolved.folder.value, msg_ids=ids
+            )
             # Server-side search may find messages that are not cached yet.
             confirmed = {"ok": False}
             done = threading.Event()
@@ -1004,7 +1027,7 @@ class SpamCleanerApp:
                     len(ids),
                     size_bytes,
                     mode,
-                    self.controller.folder.label,
+                    resolved.folder.label,
                 )
                 done.set()
 
@@ -1013,7 +1036,7 @@ class SpamCleanerApp:
             if not confirmed["ok"] or not ids:
                 return
             result = self.controller.delete_messages(
-                ids, mode, progress=self._progress, cancelled=self._cancel.is_set
+                resolved, mode, progress=self._progress, cancelled=self._cancel.is_set
             )
             summary = (
                 f"Deleted {result.deleted} of {result.requested} email(s) "
