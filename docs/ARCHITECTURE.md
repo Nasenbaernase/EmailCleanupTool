@@ -94,5 +94,6 @@ Until the folder index is complete, Refresh keeps loading the next older window.
 - Demo Mode lets the user rehearse the flow with no mailbox access.
 - Header parsing uses `email.utils.parseaddr` and `email.header.decode_header`; malformed headers do not crash the UI.
 - Addresses are lowercased so mixed-case aliases group together. Quoted local parts group with the unquoted form.
+- Raw header bytes are decoded as UTF-8, with Latin-1 as the fallback. Addresses containing U+FFFD are treated as unknown and are never deleted as a group.
 - UIDVALIDITY is stored per folder. Deletes pass the expected value and re-check it every time the source folder is selected, including after a reconnect. Gmail permanent delete checks Trash with Trash's own UIDVALIDITY.
 - A missing Trash folder is not guessed. The delete stops and asks for the Trash folder name.

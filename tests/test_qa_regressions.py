@@ -443,12 +443,12 @@ def test_reconcile_rotates_past_the_oldest_window(controller):
     controller.load_page(resume=False)
     fake.messages = [m for m in fake.messages if m.uid != 25]
     fake._rebuild_index()
-    first = controller.reconcile_missing_messages(limit=10)
+    first = controller.reconcile_missing_messages(limit=10, time_budget_s=0.0001)
     assert first == 0
     assert "25" in controller.cache.known_ids(controller.account_key, "SPAM")
     removed = 0
     for _ in range(4):
-        removed += controller.reconcile_missing_messages(limit=10)
+        removed += controller.reconcile_missing_messages(limit=10, time_budget_s=0.0001)
     assert removed == 1
     assert "25" not in controller.cache.known_ids(controller.account_key, "SPAM")
     backend.disconnect()
@@ -468,12 +468,8 @@ def test_reconcile_unparseable_search_prunes_nothing(controller):
         return original(command, *args)
 
     fake.uid = uid  # type: ignore[method-assign]
-    try:
-        controller.reconcile_missing_messages()
-        raised = False
-    except RuntimeError:
-        raised = True
-    assert raised
+    removed = controller.reconcile_missing_messages()
+    assert removed == 0
     assert controller.indexed_count() == 3
     backend.disconnect()
 
@@ -535,6 +531,171 @@ def test_real_google_credentials_report_scopes(tmp_path):
     creds = credentials.Credentials.from_authorized_user_file(str(path), list(IMAP_OAUTH_SCOPES))
     assert SCOPE_FULL in set(creds.scopes or [])
     assert scopes_satisfied(creds, IMAP_OAUTH_SCOPES) is True
+
+
+def test_failed_search_does_not_skip_new_mail_or_complete_the_folder(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 6)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 2
+    controller.load_page(resume=False)
+    oldest = controller.sync_state().cursor.oldest_uid
+    fake.search_returns_no = True
+    try:
+        controller.load_page(resume=True)
+        raised = False
+    except Exception:
+        raised = True
+    assert raised
+    assert controller.sync_state().complete is False
+    assert controller.sync_state().cursor.oldest_uid == oldest
+    fake.search_returns_no = False
+    fake.messages.extend(_imap_msg(i, f"N <n{i}@example.com>") for i in range(6, 9))
+    fake._rebuild_index()
+    controller.cache.save_sync_state(
+        controller.account_key,
+        "SPAM",
+        PageCursor(oldest_uid="1", newest_uid="5", complete=True),
+        complete=True,
+    )
+    fake.search_returns_no = True
+    try:
+        controller.load_page(refresh_new=True)
+        raised_new = False
+    except Exception:
+        raised_new = True
+    assert raised_new
+    assert controller.sync_state().cursor.newest_uid == "5"
+    backend.disconnect()
+
+
+def test_legacy_sample_spans_the_uid_range_and_keeps_cache_when_few_are_missing(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 41)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 50
+    controller.load_page(resume=False)
+    with controller.cache._lock:
+        controller.cache._conn.execute(
+            "UPDATE sync_state SET uidvalidity='' WHERE account_key=? AND folder=?",
+            (controller.account_key, "SPAM"),
+        )
+        controller.cache._conn.commit()
+    fake.messages = [m for m in fake.messages if m.uid != 1]
+    fake._rebuild_index()
+    controller.load_page(resume=True)
+    assert controller.indexed_count() >= 39
+    backend.disconnect()
+
+
+def test_move_no_without_uidplus_does_not_copy():
+    fake = FakeIMAP(
+        [_imap_msg(1, "A <a@example.com>")],
+        supports_move=True,
+        supports_uidplus=False,
+    )
+    fake.move_returns_no = True
+    backend = _backend(fake)
+    result = backend.delete_ids(FolderId.SPAM, ["1"], DeleteMode.TRASH)
+    assert result.deleted == 0
+    assert not any(cmd[0] == "UID" and cmd[1] == "COPY" for cmd in fake.commands)
+    assert not any(m.folder == "TRASH" for m in fake.messages)
+    backend.disconnect()
+
+
+def test_uidvalidity_reset_during_refresh_new_keeps_fresh_cursor(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 6)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 10
+    controller.load_page(resume=False)
+    fake.uidvalidity = 44
+    fake.messages = [_imap_msg(i, f"R <r{i}@example.com>") for i in range(1, 4)]
+    fake._rebuild_index()
+    controller.load_page(refresh_new=True)
+    state = controller.sync_state()
+    assert state.cursor.oldest_uid
+    assert controller.indexed_count() == 3
+    backend.disconnect()
+
+
+def test_repeated_all_search_sees_newly_arrived_mail(controller):
+    fake = FakeIMAP([_imap_msg(1, "Alice <alice@example.com>")])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.load_page(resume=False)
+    first = controller.resolve_delete_ids(["alice@example.com"], DeleteScope.ALL_IN_FOLDER)
+    assert first == ["1"]
+    fake.messages.append(_imap_msg(2, "Alice <alice@example.com>"))
+    fake._rebuild_index()
+    second = controller.resolve_delete_ids(["alice@example.com"], DeleteScope.ALL_IN_FOLDER)
+    assert second == ["2", "1"] or second == ["1", "2"]
+    backend.disconnect()
+
+
+def test_garbled_cached_senders_are_dropped_on_upgrade(cache_path):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from email_cleanup_tool.cache import HeaderCache
+    from email_cleanup_tool.models import SpamMessage
+
+    cache = HeaderCache(cache_path)
+    cache.upsert_messages(
+        "imap:user@example.com",
+        "INBOX",
+        [
+            SpamMessage(
+                msg_id="1",
+                sender_email="ok@example.com",
+                display_name="Ok",
+                subject="Hi",
+                date=datetime(2026, 12, 20, tzinfo=timezone.utc),
+                size_bytes=10,
+            )
+        ],
+    )
+    cache.close()
+    raw = sqlite3.connect(cache_path)
+    raw.execute(
+        "UPDATE messages SET sender_email=? WHERE msg_id='1'",
+        ("jos\ufffd\ufffd@example.com",),
+    )
+    raw.commit()
+    raw.close()
+    upgraded = HeaderCache(cache_path)
+    assert upgraded.count_messages("imap:user@example.com", "INBOX") == 0
+    upgraded.close()
+
+
+def test_untrustworthy_sender_is_never_deleted(controller):
+    controller.folder = FolderId.SPAM
+    controller.connect(DemoBackend())
+    try:
+        controller.resolve_delete_ids(["(unknown sender)"], DeleteScope.LOADED)
+        raised = False
+    except RuntimeError as exc:
+        raised = "could not be read reliably" in str(exc)
+    assert raised
+
+
+def test_reconcile_covers_more_than_two_thousand_uids_in_one_refresh(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 2501)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 2500
+    controller.load_page(resume=False)
+    fake.messages = [m for m in fake.messages if m.uid != 2400]
+    fake._rebuild_index()
+    removed = controller.reconcile_missing_messages()
+    assert removed == 1
+    assert "2400" not in controller.cache.known_ids(controller.account_key, "SPAM")
+    backend.disconnect()
 
 
 def test_token_write_does_not_leave_world_readable_temp(tmp_path):

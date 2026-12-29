@@ -89,8 +89,9 @@ def test_poll_queue_coalesces_chunk_refreshes_and_keeps_progress(cache_path):
     for _ in range(30):
         app._request_refresh()
     app._poll_queue()
+    _pump(root, 1.5, done=lambda: not app._view_refresh_running)
     assert app.progress_var.get() == "Loaded 400 / 500000..."
-    assert len(calls) == 1
+    assert calls == []
     root.destroy()
     controller.close()
 
@@ -127,9 +128,9 @@ def test_search_trace_is_debounced(cache_path):
     started: list[int] = []
     original_start = app._start_background_view_refresh
 
-    def start_spy(*, interactive: bool = False) -> None:
+    def start_spy(*, interactive: bool = False, selection_only: bool = False) -> None:
         started.append(1)
-        original_start(interactive=interactive)
+        original_start(interactive=interactive, selection_only=selection_only)
 
     app._start_background_view_refresh = start_spy  # type: ignore[method-assign]
     app.search_var.set("s")
@@ -486,6 +487,44 @@ def test_all_senders_status_notes_the_message_cap(cache_path):
     app = SpamCleanerApp(root, controller=controller)
     app.refresh_views()
     assert "Showing first 2000 of 2100" in app.status_var.get()
+    root.destroy()
+    controller.close()
+
+
+def test_load_end_does_not_rebuild_views_on_the_tk_thread(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 40, 4)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    sync_calls: list[int] = []
+    original = app.refresh_views
+
+    def spy() -> None:
+        sync_calls.append(1)
+        original()
+
+    app.refresh_views = spy  # type: ignore[method-assign]
+    app._busy = False
+    app._view_refresh_pending = True
+    app._view_refresh_running = False
+    app._poll_queue()
+    _pump(root, 1.5, done=lambda: not app._view_refresh_running)
+    assert sync_calls == []
+    root.destroy()
+    controller.close()
+
+
+def test_selection_only_refresh_keeps_pending_full_refresh(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 20, 2)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    app._view_refresh_pending = True
+    app._start_background_view_refresh(interactive=True, selection_only=True)
+    assert app._view_refresh_pending is True
+    _pump(root, 1.5, done=lambda: not app._view_refresh_running)
     root.destroy()
     controller.close()
 

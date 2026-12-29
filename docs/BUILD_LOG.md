@@ -556,3 +556,43 @@ A real Tk smoke test typed a Quick Filter, selected a sender, and kept the filte
 | Fake IMAP preload of 500,000 headers | 105.747 s, folder complete |
 
 Preload is faster than the 122.968 s run because pages no longer scan every cached id. It is still slower than the earlier 80 s run because each page checks UIDVALIDITY.
+
+## QA retest follow-up (2026-12-28)
+
+Independent QA retested `94c378a` and confirmed the original blockers were fixed. The remaining and new issues below were fixed on PR #4. PR #3 was not modified. Refresh still loads older mail until the folder is fully indexed.
+
+### Findings and fixes
+
+1. **Raw UTF-8 headers.** Header bytes are decoded as UTF-8, with Latin-1 as the fallback, so `josé@example.com` and `josá@example.com` stay distinct. MIME encoded-words still decode. An address containing U+FFFD is treated as untrustworthy. Cached rows that already contain U+FFFD are dropped on upgrade and the folder is marked incomplete so Refresh re-fetches them. Deletes refuse an ambiguous sender.
+2. **Failed SEARCH.** `_uid_search` raises on NO, a missing reply, or a malformed reply. Page load then aborts without advancing cursors or marking the folder complete.
+3. **OAuth scopes.** The scopes recorded in `token-imap.json` are checked before the token is loaded. google-auth is no longer given the requested scopes, because that replaces the saved ones. A refresh writes back the recorded scopes.
+4. **Legacy cache sample.** The sample is spread across the full UID range. The cache is kept when surviving sampled headers match and missing messages are a small minority. Those missing rows can be reconciled later. The cache is reset only on a header mismatch or when too little can be verified.
+5. **Tk stalls.** Load completion, folder changes, and message reloads no longer run `refresh_views()` on the Tk thread. A sender-only refresh no longer clears a pending full refresh.
+6. **Reconcile coverage.** One Refresh walks the folder in bounded SEARCH windows of up to 20,000 UIDs, with an 8 second budget. A reconcile failure is reported in the progress line and does not fail the refresh. Errors still prune nothing.
+7. **MOVE then COPY.** If MOVE returns NO, COPY runs only when UIDPLUS is present. Permanent delete also requires UIDPLUS before expunging.
+8. **UIDVALIDITY reset.** If Refresh of new mail finds an empty cache after a reset, the load is treated as a fresh first page and keeps that page's cursor.
+9. **Sender search cache.** Exact-sender UID results are reused only for one `resolve_delete_ids` call, so a later ALL search sees newly arrived mail.
+10. **From parsing.** The first valid `local@domain` address is used. Text without a mailbox is `(unknown sender)`. Address structure is parsed before MIME display names are decoded, so an encoded display name cannot spoof the mailbox.
+11. **Extra SELECT calls.** After a folder is already selected, UIDVALIDITY is rechecked with STATUS instead of another SELECT.
+
+### Commands and results
+
+```bash
+python3 -m pytest --override-ini addopts= -q
+```
+
+Result: **151 passed**. The suite includes a real Tk event loop.
+
+500,000-message timings after this retest follow-up:
+
+| Step | Result |
+| --- | --- |
+| Sender list | 0.815 s |
+| Quick Filter in the controller | 0.254 s |
+| Fake IMAP preload of 500,000 headers | 102.461 s, folder complete, 501 SELECT commands |
+| Real Tk GUI preload | 116.224 s, folder complete |
+| Longest Tk poll during that GUI preload | 0.452 s |
+| GUI Quick Filter | 2.538 s |
+| GUI sender selection | 0.332 s |
+
+The previous longest GUI preload stall was 7.0 s. Preload SELECT count fell because later validity checks use STATUS.

@@ -35,6 +35,8 @@ class FakeIMAP:
         self.fail_login = False
         self.supports_move = supports_move
         self.supports_uidplus = supports_uidplus
+        self.move_returns_no = False
+        self.search_returns_no = False
         self.uidvalidity = 1
         self.uidvalidity_by_folder: dict[str, int] = {}
         self.untagged_responses: dict[str, list[bytes]] = {}
@@ -160,6 +162,8 @@ class FakeIMAP:
         command = command.upper()
         self.commands.append(("UID", command, args))
         if command == "SEARCH":
+            if self.search_returns_no:
+                return "NO", [b"SEARCH failed"]
             return self._search(args)
         if command == "FETCH":
             return self._fetch(args)
@@ -313,7 +317,7 @@ class FakeIMAP:
         return "OK", [b"COPY"]
 
     def _move(self, args):
-        if not self.supports_move:
+        if not self.supports_move or self.move_returns_no:
             return "NO", [b"MOVE not supported"]
         self._copy(args)
         self._store((args[0], "+FLAGS", r"(\Deleted)"))

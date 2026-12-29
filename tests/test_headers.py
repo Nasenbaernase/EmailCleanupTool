@@ -1,5 +1,6 @@
 """Sender header decoding, normalization, and size formatting."""
 
+from email_cleanup_tool.backends.imap import parse_header_bytes
 from email_cleanup_tool.headers import (
     decode_mime_header,
     format_message_size,
@@ -34,8 +35,41 @@ def test_decode_mime_encoded_display_name():
 
 def test_malformed_from_header_does_not_raise():
     name, addr = parse_from_header("not-an-address")
-    assert addr == "(unknown sender)" or "@" not in addr
+    assert addr == "(unknown sender)"
     assert isinstance(name, str)
+    name_not, addr_not = parse_from_header("not")
+    assert addr_not == "(unknown sender)"
+
+
+def test_raw_utf8_addresses_do_not_collapse_to_replacement_chars():
+    jose = parse_header_bytes("From: José <josé@example.com>\r\nSubject: Olá\r\n".encode("utf-8"))
+    josa = parse_header_bytes("From: Josá <josá@example.com>\r\nSubject: Olá\r\n".encode("utf-8"))
+    _name_a, addr_a = parse_from_header(jose["from"])
+    _name_b, addr_b = parse_from_header(josa["from"])
+    assert addr_a == "josé@example.com"
+    assert addr_b == "josá@example.com"
+    assert addr_a != addr_b
+    assert "\ufffd" not in jose["subject"]
+    assert jose["subject"] == "Olá"
+
+
+def test_mime_encoded_subject_still_decodes_after_raw_utf8_headers():
+    raw = b"From: Alice <alice@example.com>\r\nSubject: =?UTF-8?Q?Prize_Office?=\r\n"
+    headers = parse_header_bytes(raw)
+    assert decode_mime_header(headers["subject"]) == "Prize Office"
+
+
+def test_from_header_uses_first_valid_address_and_rejects_non_mailboxes():
+    _name, addr = parse_from_header("Alice <alice@example.com>, Bob <bob@example.com>")
+    assert addr == "alice@example.com"
+    _name_bad, addr_bad = parse_from_header("not an address")
+    assert addr_bad == "(unknown sender)"
+
+
+def test_encoded_display_name_cannot_spoof_the_mailbox():
+    raw = "=?UTF-8?B?QWxpY2UgPGFsaWNlQGV4YW1wbGUuY29tPg==?= <evil@example.com>"
+    _name, addr = parse_from_header(raw)
+    assert addr == "evil@example.com"
 
 
 def test_size_formatting_uses_mb_for_totals_and_human_units_for_messages():
