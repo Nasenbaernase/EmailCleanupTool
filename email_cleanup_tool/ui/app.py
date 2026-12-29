@@ -298,11 +298,14 @@ class SpamCleanerApp:
     def _update_status(self) -> None:
         selected = self._selected_sender_emails()
         selected_messages = 0
+        shown = 0
         if selected:
-            selected_messages = len(self.controller.cached_messages(selected))
-        self.status_var.set(
-            self.controller.status_summary(len(selected), selected_messages)
-        )
+            selected_messages = self.controller.selected_message_count(selected)
+            shown = len(self.message_tree.get_children())
+        summary = self.controller.status_summary(len(selected), selected_messages)
+        if selected and selected_messages > shown:
+            summary += f"  |  Showing first {shown} of {selected_messages}"
+        self.status_var.set(summary)
 
     def _request_refresh(self) -> None:
         """Ask the Tk thread to rebuild the panes after a cache write."""
@@ -389,10 +392,14 @@ class SpamCleanerApp:
             order_column=snapshot["message_sort_column"],
             descending=snapshot["message_sort_desc"],
         )
-        selected_messages = len(messages) if sender_emails else 0
+        selected_messages = (
+            self.controller.selected_message_count(sender_emails) if sender_emails else 0
+        )
         status = self.controller.status_summary(
             len(sender_emails), selected_messages, folder=folder
         )
+        if sender_emails and selected_messages > len(messages):
+            status += f"  |  Showing first {len(messages)} of {selected_messages}"
         return {
             "generation": snapshot["generation"],
             "groups": groups,
@@ -426,6 +433,7 @@ class SpamCleanerApp:
                 self._view_refresh_pending = True
             return
         self._view_refresh_running = True
+        self._view_refresh_pending = False
         snapshot = self._view_snapshot()
         snapshot["generation"] = self._begin_view_generation()
         started = time.monotonic()
@@ -509,11 +517,16 @@ class SpamCleanerApp:
                 order_column=model.get("message_sort_column"),
                 descending=model.get("message_sort_desc"),
             )
+            true_count = (
+                self.controller.selected_message_count(painted_senders) if painted_senders else 0
+            )
             status = self.controller.status_summary(
                 len(painted_senders),
-                len(messages) if painted_senders else 0,
+                true_count,
                 folder=model.get("folder"),
             )
+            if painted_senders and true_count > len(messages):
+                status += f"  |  Showing first {len(messages)} of {true_count}"
         else:
             messages = model["messages"]
             status = model["status"]
@@ -554,9 +567,9 @@ class SpamCleanerApp:
         except queue.Empty:
             pass
         if force_refresh:
-            # Always paint the finished state, even if a throttled refresh
-            # was skipped a moment earlier.
-            self._apply_view_refresh(force=True)
+            # Paint the finished state off the Tk thread, with the same
+            # stale-result checks as other background refreshes.
+            self._start_background_view_refresh(interactive=True)
         elif self._interactive_refresh_pending and not self._view_refresh_running:
             self._interactive_refresh_pending = False
             self._start_background_view_refresh(interactive=True)
@@ -700,6 +713,7 @@ class SpamCleanerApp:
                 )
             else:
                 state = self.controller.sync_state()
+                self.controller.reconcile_missing_messages()
                 if state and state.complete:
                     self.controller.load_page(
                         refresh_new=True,
@@ -796,8 +810,7 @@ class SpamCleanerApp:
             # restoring the same selection.
             return
         self._painted_selection = current
-        self._reload_messages()
-        self._update_status()
+        self._start_background_view_refresh(interactive=True)
 
     def _on_message_selected(self) -> None:
         selection = self.message_tree.selection()

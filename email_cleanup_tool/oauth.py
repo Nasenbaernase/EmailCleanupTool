@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 from urllib.error import HTTPError, URLError
@@ -50,8 +51,10 @@ def granted_scopes(creds: Any) -> set[str]:
 
 def scopes_satisfied(creds: Any, required: Sequence[str]) -> bool:
     granted = granted_scopes(creds)
+    # A token with no recorded scopes cannot prove it has IMAP access.
+    # Fail closed and ask the user to sign in again.
     if not granted:
-        return True
+        return False
     if SCOPE_FULL in granted and SCOPE_FULL in set(required):
         # Full-mail is enough for IMAP. Email/openid are requested so we can
         # learn the address; missing them is handled after sign-in.
@@ -62,7 +65,7 @@ def scopes_satisfied(creds: Any, required: Sequence[str]) -> bool:
 def token_has_full_mail_scope(creds: Any) -> bool:
     granted = granted_scopes(creds)
     if not granted:
-        return True
+        return False
     return SCOPE_FULL in granted
 
 
@@ -252,8 +255,28 @@ def resolve_gmail_address(
 
 
 def _write_token(token_file: Path, creds: Any) -> None:
+    """Write the token atomically with owner-only permissions where the OS allows."""
     token_file.parent.mkdir(parents=True, exist_ok=True)
-    token_file.write_text(creds.to_json(), encoding="utf-8")
+    payload = creds.to_json()
+    tmp_path = token_file.with_name(token_file.name + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    os.replace(str(tmp_path), str(token_file))
+    try:
+        os.chmod(token_file, 0o600)
+    except OSError:
+        pass
 
 
 __all__ = [

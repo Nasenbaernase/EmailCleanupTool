@@ -199,7 +199,7 @@ def test_throttled_refresh_still_paints_final_state(cache_path):
 
     app._ui_queue.put(("done", "Pre-load finished"))
     app._poll_queue()
-    assert calls == ["refresh"]
+    _pump(root, 1.5, done=lambda: not app._view_refresh_running and not app._busy)
     assert app._busy is False
     assert app.progress_var.get() == "Pre-load finished"
     assert app._view_refresh_pending is False
@@ -216,6 +216,7 @@ def test_sender_selection_reloads_only_that_sender(cache_path):
     app.refresh_views()
     app.sender_tree.selection_set("sender00002@example.com")
     app._on_sender_selected()
+    _pump(root, 1.5, done=lambda: bool(app.message_tree.get_children()) and not app._view_refresh_running)
     rows = app.message_tree.get_children()
     assert rows
     for iid in rows:
