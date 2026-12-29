@@ -26,6 +26,7 @@ class FakeIMAP:
         messages: Optional[list[FakeImapMessage]] = None,
         list_lines: Optional[list[bytes]] = None,
         supports_move: bool = True,
+        supports_uidplus: bool = True,
     ) -> None:
         self.messages = list(messages or [])
         self.commands: list[tuple] = []
@@ -33,7 +34,9 @@ class FakeIMAP:
         self.logged_in = False
         self.fail_login = False
         self.supports_move = supports_move
+        self.supports_uidplus = supports_uidplus
         self.uidvalidity = 1
+        self.uidvalidity_by_folder: dict[str, int] = {}
         self.untagged_responses: dict[str, list[bytes]] = {}
         self.starttls_called = False
         self.fail_authenticate = False
@@ -95,7 +98,9 @@ class FakeIMAP:
 
     def capability(self):
         self.commands.append(("CAPABILITY",))
-        caps = "IMAP4REV1 UIDPLUS"
+        caps = "IMAP4REV1"
+        if self.supports_uidplus:
+            caps += " UIDPLUS"
         if self.supports_move:
             caps += " MOVE"
         return "OK", [caps.encode("ascii")]
@@ -114,9 +119,10 @@ class FakeIMAP:
         previous = self.selected
         self.selected = name
         uids = [m.uid for m in self._in_selected()]
+        validity = self.uidvalidity_by_folder.get(self._folder_key(), self.uidvalidity)
         self.selected = previous
         uidnext = (max(uids) + 1) if uids else 1
-        return "OK", [f"{name} (UIDNEXT {uidnext} UIDVALIDITY {self.uidvalidity})".encode("ascii")]
+        return "OK", [f"{name} (UIDNEXT {uidnext} UIDVALIDITY {validity})".encode("ascii")]
 
     def select(self, mailbox):
         self._maybe_drop()
@@ -124,7 +130,8 @@ class FakeIMAP:
         self.selected = name
         self.commands.append(("SELECT", name))
         count = len(self._in_selected())
-        self.untagged_responses["UIDVALIDITY"] = [str(self.uidvalidity).encode("ascii")]
+        validity = self.uidvalidity_by_folder.get(self._folder_key(), self.uidvalidity)
+        self.untagged_responses["UIDVALIDITY"] = [str(validity).encode("ascii")]
         return "OK", [str(count).encode("ascii")]
 
     def fetch(self, message_set, spec):

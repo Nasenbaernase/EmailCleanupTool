@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from types import SimpleNamespace
+
+import pytest
 
 from email_cleanup_tool.backends.demo import DemoBackend
 from email_cleanup_tool.backends.imap import ImapBackend, discover_special_folders
@@ -209,3 +212,340 @@ def test_refresh_still_loads_older_mail_until_complete(controller):
     assert controller.sync_state().complete is False
     controller.load_page(resume=True)
     assert controller.indexed_count() == 10
+
+
+def test_cancel_new_mail_after_first_chunk_advances_only_fetched_prefix(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 6)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 10
+    controller.load_page(resume=False)
+    old_newest = int(controller.sync_state().cursor.newest_uid)
+    fake.messages.extend(_imap_msg(i, f"New <n{i}@example.com>") for i in range(6, 520))
+    fake._rebuild_index()
+    fetches = {"n": 0}
+    original_uid = fake.uid
+
+    def uid(command, *args):
+        if str(command).upper() == "FETCH":
+            fetches["n"] += 1
+        return original_uid(command, *args)
+
+    fake.uid = uid  # type: ignore[method-assign]
+    controller.page_size = 500
+    controller.load_page(refresh_new=True, cancelled=lambda: fetches["n"] >= 1)
+    newest = int(controller.sync_state().cursor.newest_uid)
+    assert newest == old_newest + 400
+    assert newest < 519
+    cached = controller.cache.known_ids(controller.account_key, "SPAM")
+    assert str(old_newest + 401) not in cached
+    controller.load_page(refresh_new=True)
+    assert str(old_newest + 401) in controller.cache.known_ids(controller.account_key, "SPAM")
+    backend.disconnect()
+
+
+def test_newest_uid_repair_runs_only_once(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 11)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 10
+    controller.load_page(resume=False)
+    controller.cache.save_sync_state(
+        controller.account_key,
+        "SPAM",
+        PageCursor(oldest_uid="1", newest_uid="5", complete=False),
+        complete=False,
+    )
+    controller.cache.mark_newest_uid_migrated(controller.account_key, "SPAM")
+    controller.load_page(resume=True)
+    assert controller.sync_state().cursor.newest_uid == "5"
+    backend.disconnect()
+
+
+def test_max_cached_uid_is_not_scanned_on_every_page(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 31)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 10
+    calls = {"n": 0}
+    original = controller.cache.max_cached_uid
+
+    def spy(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    controller.cache.max_cached_uid = spy  # type: ignore[method-assign]
+    controller.preload_until_complete()
+    assert calls["n"] <= 1
+    backend.disconnect()
+
+
+def test_new_mail_fallback_takes_lowest_uids_when_highest_is_unknown():
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 6)])
+    backend = _backend(fake)
+    backend._highest_uid = lambda total, mailbox=None: None  # type: ignore[method-assign]
+    page = backend.fetch_page(FolderId.SPAM, page_size=2, newer_than_uid="1")
+    assert [item.msg_id for item in page.messages] == ["2", "3"]
+    backend.disconnect()
+
+
+def test_uidvalidity_change_during_page_load_aborts():
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 4)])
+    backend = _backend(fake)
+    original_select = fake.select
+    selects = {"n": 0}
+
+    def select(mailbox):
+        result = original_select(mailbox)
+        selects["n"] += 1
+        if selects["n"] == 1:
+            fake.uidvalidity = 77
+        return result
+
+    fake.select = select  # type: ignore[method-assign]
+    try:
+        backend.fetch_page(FolderId.SPAM, page_size=3)
+        raised = False
+    except Exception as exc:
+        raised = "UIDVALIDITY" in str(exc)
+    assert raised
+    backend.disconnect()
+
+
+def test_delete_aborts_when_uidvalidity_changes_before_store():
+    fake = FakeIMAP([_imap_msg(1, "A <a@example.com>"), _imap_msg(2, "B <b@example.com>")])
+    backend = _backend(fake)
+    original_select = fake.select
+    selects = {"n": 0}
+
+    def select(mailbox):
+        selects["n"] += 1
+        if selects["n"] >= 2:
+            fake.uidvalidity = 42
+        return original_select(mailbox)
+
+    fake.select = select  # type: ignore[method-assign]
+    result = backend.delete_ids(
+        FolderId.SPAM, ["1"], DeleteMode.TRASH, expected_uidvalidity="1"
+    )
+    assert result.deleted == 0
+    assert any("UIDVALIDITY" in err for err in result.errors)
+    assert any(m.uid == 1 and m.folder == "SPAM" for m in fake.messages)
+    backend.disconnect()
+
+
+def test_gmail_trash_step_uses_trash_uidvalidity():
+    fake = FakeIMAP(
+        [_imap_msg(1, "A <a@example.com>")],
+        supports_move=False,
+    )
+    fake.uidvalidity_by_folder = {"SPAM": 1, "TRASH": 9}
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.gmail.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    result = backend.delete_ids(
+        FolderId.SPAM, ["1"], DeleteMode.PERMANENT, expected_uidvalidity="1"
+    )
+    assert result.deleted == 1
+    backend.disconnect()
+
+
+def test_legacy_cache_compares_headers_not_just_uid_existence(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 4)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.load_page(resume=False)
+    with controller.cache._lock:
+        controller.cache._conn.execute(
+            "UPDATE sync_state SET uidvalidity='' WHERE account_key=? AND folder=?",
+            (controller.account_key, "SPAM"),
+        )
+        controller.cache._conn.commit()
+    fake.messages[0].subject = "Different subject"
+    controller.load_page(resume=False)
+    assert controller.cache.get_sync_state(controller.account_key, "SPAM").uidvalidity == "1"
+    subjects = {m.subject for m in controller.cache.list_messages(controller.account_key, "SPAM")}
+    assert "Different subject" in subjects
+    backend.disconnect()
+
+
+def test_legacy_cache_transient_error_does_not_wipe(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 4)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.load_page(resume=False)
+    with controller.cache._lock:
+        controller.cache._conn.execute(
+            "UPDATE sync_state SET uidvalidity='' WHERE account_key=? AND folder=?",
+            (controller.account_key, "SPAM"),
+        )
+        controller.cache._conn.commit()
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("temporary network error")
+
+    backend.fetch_headers_for_uids = boom  # type: ignore[method-assign]
+    try:
+        controller.load_page(resume=False)
+        raised = False
+    except RuntimeError as exc:
+        raised = "left unchanged" in str(exc)
+    assert raised
+    assert controller.indexed_count() == 3
+    backend.disconnect()
+
+
+def test_uidplus_is_checked_before_copy_to_trash():
+    fake = FakeIMAP(
+        [_imap_msg(1, "A <a@example.com>")],
+        supports_move=False,
+        supports_uidplus=False,
+    )
+    backend = _backend(fake)
+    result = backend.delete_ids(FolderId.SPAM, ["1"], DeleteMode.TRASH)
+    assert result.deleted == 0
+    assert not any(cmd[0] == "UID" and cmd[1] == "COPY" for cmd in fake.commands)
+    assert any(m.uid == 1 and m.folder == "SPAM" for m in fake.messages)
+    backend.disconnect()
+
+
+def test_cancelled_sender_search_is_not_cached():
+    fake = FakeIMAP([_imap_msg(i, "Alice <alice@example.com>") for i in range(1, 450)])
+    backend = _backend(fake)
+    calls = {"n": 0}
+
+    def cancelled():
+        calls["n"] += 1
+        return calls["n"] > 1
+
+    backend.search_sender_ids(FolderId.SPAM, "alice@example.com", cancelled=cancelled)
+    assert backend._sender_uid_cache == {}
+    found = backend.search_all_sender_ids(FolderId.SPAM, "alice@example.com")
+    assert len(found) == 449
+    backend.disconnect()
+
+
+def test_reconcile_rotates_past_the_oldest_window(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 31)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.page_size = 40
+    controller.load_page(resume=False)
+    fake.messages = [m for m in fake.messages if m.uid != 25]
+    fake._rebuild_index()
+    first = controller.reconcile_missing_messages(limit=10)
+    assert first == 0
+    assert "25" in controller.cache.known_ids(controller.account_key, "SPAM")
+    removed = 0
+    for _ in range(4):
+        removed += controller.reconcile_missing_messages(limit=10)
+    assert removed == 1
+    assert "25" not in controller.cache.known_ids(controller.account_key, "SPAM")
+    backend.disconnect()
+
+
+def test_reconcile_unparseable_search_prunes_nothing(controller):
+    fake = FakeIMAP([_imap_msg(i, f"S <s{i}@example.com>") for i in range(1, 4)])
+    backend = _backend(fake)
+    controller.folder = FolderId.SPAM
+    controller.connect(backend)
+    controller.load_page(resume=False)
+    original = fake.uid
+
+    def uid(command, *args):
+        if str(command).upper() == "SEARCH":
+            return "OK", [b"1 2 nope"]
+        return original(command, *args)
+
+    fake.uid = uid  # type: ignore[method-assign]
+    try:
+        controller.reconcile_missing_messages()
+        raised = False
+    except RuntimeError:
+        raised = True
+    assert raised
+    assert controller.indexed_count() == 3
+    backend.disconnect()
+
+
+def test_quoted_sender_rows_are_normalized_on_upgrade(cache_path):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from email_cleanup_tool.cache import HeaderCache
+    from email_cleanup_tool.models import SpamMessage
+
+    cache = HeaderCache(cache_path)
+    cache.upsert_messages(
+        "imap:user@example.com",
+        "INBOX",
+        [
+            SpamMessage(
+                msg_id="1",
+                sender_email="alice.bob@example.com",
+                display_name="Alice",
+                subject="Hi",
+                date=datetime(2026, 12, 20, tzinfo=timezone.utc),
+                size_bytes=10,
+            )
+        ],
+    )
+    cache.close()
+    raw = sqlite3.connect(cache_path)
+    raw.execute(
+        "UPDATE messages SET sender_email=? WHERE msg_id='1'",
+        ('"alice.bob"@example.com',),
+    )
+    raw.commit()
+    raw.close()
+    upgraded = HeaderCache(cache_path)
+    groups = upgraded.list_senders("imap:user@example.com", "INBOX")
+    upgraded.close()
+    assert [group.email for group in groups] == ["alice.bob@example.com"]
+
+
+def test_real_google_credentials_report_scopes(tmp_path):
+    credentials = pytest.importorskip("google.oauth2.credentials")
+    from email_cleanup_tool.oauth import IMAP_OAUTH_SCOPES, SCOPE_FULL
+
+    path = tmp_path / "token-imap.json"
+    path.write_text(
+        json.dumps(
+            {
+                "token": "access",
+                "refresh_token": "refresh",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_id": "id",
+                "client_secret": "secret",
+                "scopes": list(IMAP_OAUTH_SCOPES),
+            }
+        ),
+        encoding="utf-8",
+    )
+    creds = credentials.Credentials.from_authorized_user_file(str(path), list(IMAP_OAUTH_SCOPES))
+    assert SCOPE_FULL in set(creds.scopes or [])
+    assert scopes_satisfied(creds, IMAP_OAUTH_SCOPES) is True
+
+
+def test_token_write_does_not_leave_world_readable_temp(tmp_path):
+    from email_cleanup_tool.oauth import _write_token
+
+    path = tmp_path / "token-imap.json"
+    leftover = tmp_path / "token-imap.json.tmp"
+    leftover.write_text("old", encoding="utf-8")
+    os.chmod(leftover, 0o644)
+    _write_token(path, SimpleNamespace(to_json=lambda: '{"token":"x"}'))
+    leftovers = list(tmp_path.glob("*.tmp"))
+    assert leftovers == []
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600

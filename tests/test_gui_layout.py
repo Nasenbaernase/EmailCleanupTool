@@ -83,6 +83,10 @@ def test_three_pane_layout_columns_and_toolbar(cache_path):
 
     app.sender_tree.selection_set(first_sender)
     app._on_sender_selected()
+    deadline = __import__("time").time() + 2.0
+    while __import__("time").time() < deadline and not app.message_tree.get_children():
+        root.update()
+        __import__("time").sleep(0.02)
     assert app.message_tree.get_children()
 
     root.destroy()

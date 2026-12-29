@@ -429,6 +429,67 @@ def test_message_sort_during_inflight_job_is_not_overwritten(cache_path):
     controller.close()
 
 
+def test_sender_selection_does_not_rebuild_sender_tree(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 80, 4)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    before = app.sender_tree.get_children()
+    calls = {"n": 0}
+    original = app.controller.cached_sender_groups
+
+    def spy(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    app.controller.cached_sender_groups = spy  # type: ignore[method-assign]
+    app.sender_tree.selection_set("sender00001@example.com")
+    app._on_sender_selected()
+    _pump(root, 1.5, done=lambda: bool(app.message_tree.get_children()) and not app._view_refresh_running)
+    assert calls["n"] == 0
+    assert app.sender_tree.get_children() == before
+    root.destroy()
+    controller.close()
+
+
+def test_filtered_selected_count_matches_quick_filter(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 30, 3)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    app.search_var.set("Subject 1 ")
+    app._start_background_view_refresh(interactive=True)
+    _pump(root, 1.5, done=lambda: not app._view_refresh_running)
+    app.sender_tree.selection_set("sender00001@example.com")
+    app._on_sender_selected()
+    _pump(root, 1.5, done=lambda: not app._view_refresh_running)
+    shown = len(app.message_tree.get_children())
+    true_count = controller.selected_message_count(
+        ["sender00001@example.com"], query=app.search_var.get()
+    )
+    unfiltered = controller.cache.count_messages_for_senders(
+        controller.account_key, "INBOX", ["sender00001@example.com"]
+    )
+    assert true_count == shown
+    assert true_count < unfiltered
+    assert f"{true_count} message(s)" in app.status_var.get()
+    root.destroy()
+    controller.close()
+
+
+def test_all_senders_status_notes_the_message_cap(cache_path):
+    root = _tk_or_skip()
+    controller = SpamCleanerController(cache_path=cache_path)
+    _fill(controller, 2100, 5)
+    app = SpamCleanerApp(root, controller=controller)
+    app.refresh_views()
+    assert "Showing first 2000 of 2100" in app.status_var.get()
+    root.destroy()
+    controller.close()
+
+
 def test_quick_filter_matches_unicode_case(controller):
     controller.backend = _FakeBackend()
     controller.folder = FolderId.INBOX
