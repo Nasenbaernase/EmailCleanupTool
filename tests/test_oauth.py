@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from email_cleanup_tool.oauth import (
     IMAP_OAUTH_SCOPES,
     SCOPE_FULL,
@@ -102,13 +104,16 @@ def test_load_or_authorize_falls_back_when_refresh_token_is_revoked(tmp_path):
     creds_path = tmp_path / "credentials.json"
     creds_path.write_text("{}", encoding="utf-8")
     token_path = tmp_path / "token-imap.json"
-    token_path.write_text("{}", encoding="utf-8")
+    token_path.write_text(
+        json.dumps({"scopes": [SCOPE_FULL], "refresh_token": "refresh"}),
+        encoding="utf-8",
+    )
     saved = _FakeCreds(valid=False, expired=True, refresh_error=RuntimeError("invalid_grant"))
     fresh = _FakeCreds()
 
     class FakeCredentials:
         @staticmethod
-        def from_authorized_user_file(_path, _scopes):
+        def from_authorized_user_file(_path, _scopes=None):
             return saved
 
     class FakeFlow:
@@ -130,3 +135,48 @@ def test_load_or_authorize_falls_back_when_refresh_token_is_revoked(tmp_path):
     assert result is fresh
     assert saved.refresh_calls == 1
     assert token_path.read_text(encoding="utf-8")
+
+
+def test_recorded_token_scopes_are_not_replaced_by_requested_scopes(tmp_path):
+    credentials = pytest.importorskip("google.oauth2.credentials")
+    token_path = tmp_path / "token-imap.json"
+    token_path.write_text(
+        json.dumps(
+            {
+                "token": "access",
+                "refresh_token": "refresh",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_id": "id",
+                "client_secret": "secret",
+                "scopes": [SCOPE_MODIFY],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = credentials.Credentials.from_authorized_user_file(str(token_path), [SCOPE_FULL])
+    assert SCOPE_FULL in set(loaded.scopes or [])
+    from email_cleanup_tool.oauth import recorded_token_scopes
+
+    assert recorded_token_scopes(token_path) == {SCOPE_MODIFY}
+
+    creds_path = tmp_path / "credentials.json"
+    creds_path.write_text("{}", encoding="utf-8")
+    fresh = _FakeCreds()
+
+    class FakeFlow:
+        @staticmethod
+        def from_client_secrets_file(_path, _scopes):
+            return FakeFlow()
+
+        def run_local_server(self, port=0, prompt="consent"):
+            return fresh
+
+    result = load_or_authorize(
+        str(creds_path),
+        str(token_path),
+        IMAP_OAUTH_SCOPES,
+        credentials_cls=credentials.Credentials,
+        request_cls=lambda: object(),
+        flow_cls=FakeFlow,
+    )
+    assert result is fresh

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 from urllib.error import HTTPError, URLError
@@ -50,8 +52,11 @@ def granted_scopes(creds: Any) -> set[str]:
 
 def scopes_satisfied(creds: Any, required: Sequence[str]) -> bool:
     granted = granted_scopes(creds)
+    # A real google-auth Credentials object loaded from token-imap.json reports
+    # the scopes saved at sign-in, so a normal restart does not ask again.
+    # An object with no recorded scopes cannot prove IMAP access, so fail closed.
     if not granted:
-        return True
+        return False
     if SCOPE_FULL in granted and SCOPE_FULL in set(required):
         # Full-mail is enough for IMAP. Email/openid are requested so we can
         # learn the address; missing them is handled after sign-in.
@@ -59,10 +64,23 @@ def scopes_satisfied(creds: Any, required: Sequence[str]) -> bool:
     return set(required).issubset(granted)
 
 
+def recorded_token_scopes(token_path: str | Path) -> set[str]:
+    """Return the scopes stored in a token JSON file, without trusting google-auth."""
+    path = Path(token_path).expanduser()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    scopes = payload.get("scopes") or payload.get("scope") or []
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    return {str(item) for item in scopes if item}
+
+
 def token_has_full_mail_scope(creds: Any) -> bool:
     granted = granted_scopes(creds)
     if not granted:
-        return True
+        return False
     return SCOPE_FULL in granted
 
 
@@ -129,9 +147,14 @@ def load_or_authorize(
 
     token_file = Path(token_path).expanduser()
     creds = None
-    if token_file.is_file():
+    recorded = recorded_token_scopes(token_file) if token_file.is_file() else set()
+    if token_file.is_file() and SCOPE_FULL in recorded:
         try:
-            creds = credentials_cls.from_authorized_user_file(str(token_file), list(scopes))
+            # Do not pass the requested scopes: google-auth would replace the
+            # scopes actually saved in the token file.
+            creds = credentials_cls.from_authorized_user_file(str(token_file))
+        except TypeError:
+            creds = credentials_cls.from_authorized_user_file(str(token_file), list(recorded))
         except Exception:
             creds = None
     if creds and not token_has_full_mail_scope(creds):
@@ -141,6 +164,12 @@ def load_or_authorize(
     if creds and creds.refresh_token and scopes_satisfied(creds, scopes):
         try:
             creds.refresh(request_cls())
+            # Keep the scopes that were recorded at sign-in.
+            if recorded:
+                try:
+                    creds.scopes = list(recorded)
+                except Exception:
+                    pass
             _write_token(token_file, creds)
             return creds
         except Exception:
@@ -252,8 +281,45 @@ def resolve_gmail_address(
 
 
 def _write_token(token_file: Path, creds: Any) -> None:
+    """Write the token atomically with owner-only permissions where the OS allows."""
     token_file.parent.mkdir(parents=True, exist_ok=True)
-    token_file.write_text(creds.to_json(), encoding="utf-8")
+    payload = creds.to_json()
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=token_file.name + ".",
+        suffix=".tmp",
+        dir=str(token_file.parent),
+    )
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, str(token_file))
+        tmp_name = ""
+        legacy_tmp = token_file.with_name(token_file.name + ".tmp")
+        if legacy_tmp.exists():
+            try:
+                legacy_tmp.unlink()
+            except OSError:
+                pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    try:
+        os.chmod(token_file, 0o600)
+    except OSError:
+        pass
 
 
 __all__ = [
@@ -269,6 +335,7 @@ __all__ = [
     "email_from_id_token",
     "fetch_google_email",
     "legacy_modify_token_present",
+    "recorded_token_scopes",
     "load_or_authorize",
     "refresh_credentials",
     "resolve_gmail_address",

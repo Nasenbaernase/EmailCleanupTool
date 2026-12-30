@@ -13,12 +13,33 @@ IMAP_DELETE_BATCH = 100
 # Header-only FETCH chunks. 400 UIDs keeps each command modest while cutting
 # round trips versus the old 80-UID batches on large Gmail mailboxes.
 IMAP_FETCH_CHUNK = 400
+# Later IMAP pages search a bounded UID window instead of every remaining UID.
+# The span grows when UIDs are sparse, but stays small enough that one SEARCH
+# response cannot approach imaplib's default 1,000,000-byte line limit.
+IMAP_UID_SEARCH_SPAN = 2000
+IMAP_UID_SEARCH_SPAN_MAX = 20000
+
+
+def imap_quote(value: str) -> str:
+    """Quote an IMAP string and escape backslash and double-quote.
+
+    Control characters, including CR and LF, are rejected so a search string
+    cannot break out of the quoted atom.
+    """
+    text = value or ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("IMAP search text cannot contain control characters.")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def imap_from_search(sender_email: str) -> str:
-    """IMAP ``UID SEARCH`` criteria for one sender address."""
-    quoted = (sender_email or "").replace('"', "").strip()
-    return f'FROM "{quoted}"'
+    """IMAP ``UID SEARCH`` criteria for one sender address.
+
+    IMAP ``FROM`` is a substring match over the whole header, so callers must
+    still verify the parsed address before deleting.
+    """
+    return f"FROM {imap_quote((sender_email or '').strip())}"
 
 
 def chunk_ids(msg_ids: Sequence[str] | Iterable[str], size: int) -> Iterator[list[str]]:

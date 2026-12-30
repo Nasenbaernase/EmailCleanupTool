@@ -85,7 +85,16 @@ def test_imap_reconnects_after_socket_drop():
     backend.disconnect()
 
 
-def test_uid_cache_is_cleared_after_delete_and_reconnect():
+def _uid_search_criteria(fake: FakeIMAP) -> list[str]:
+    found = []
+    for cmd in fake.commands:
+        if cmd[0] == "UID" and cmd[1] == "SEARCH":
+            args = cmd[2]
+            found.append(" ".join(str(a) for a in args if a is not None))
+    return found
+
+
+def test_later_pages_search_bounded_uid_windows():
     fake = FakeIMAP(_many(6))
     backend = ImapBackend(
         username="user@gmail.com",
@@ -94,24 +103,118 @@ def test_uid_cache_is_cleared_after_delete_and_reconnect():
     )
     backend.connect()
     first = backend.fetch_page(FolderId.SPAM, page_size=2)
-    backend.fetch_page(FolderId.SPAM, page_size=2, cursor=first.cursor)
-    assert backend._uid_cache
+    second = backend.fetch_page(FolderId.SPAM, page_size=2, cursor=first.cursor)
+    assert [m.msg_id for m in second.messages] == ["4", "3"]
+    criteria = _uid_search_criteria(fake)
+    assert criteria
+    assert all("ALL" not in item for item in criteria)
+    assert any(item.startswith("UID ") and ":" in item for item in criteria)
+    # Remaining UIDs after the first page are 1..4. The search must stay inside
+    # that older window and must not ask for the whole folder.
+    assert all(item != "ALL" for item in criteria)
     backend.delete_ids(FolderId.SPAM, ["6"], DeleteMode.TRASH)
-    assert backend._uid_cache == {}
-    backend.fetch_page(FolderId.SPAM, page_size=2, cursor=first.cursor)
-    assert backend._uid_cache
     fake.drop_after_commands = fake._command_count + 1
-    backend.fetch_page(FolderId.SPAM, page_size=1, cursor=first.cursor)
-    searches_before = len(
-        [cmd for cmd in fake.commands if cmd[0] == "UID" and cmd[1] == "SEARCH"]
+    resumed = backend.fetch_page(FolderId.SPAM, page_size=2, cursor=first.cursor)
+    assert resumed.messages
+    backend.disconnect()
+
+
+def test_first_page_fetches_headers_in_chunks():
+    fake = FakeIMAP(_many(1000))
+    backend = ImapBackend(
+        username="user@gmail.com",
+        password="app-password",
+        imap_factory=lambda: fake,
     )
-    backend.fetch_page(FolderId.SPAM, page_size=1, cursor=first.cursor)
-    searches_after = len(
-        [cmd for cmd in fake.commands if cmd[0] == "UID" and cmd[1] == "SEARCH"]
+    backend.connect()
+    saved: list[int] = []
+
+    def on_messages(messages):
+        saved.append(len(messages))
+
+    page = backend.fetch_page(FolderId.SPAM, page_size=1000, on_messages=on_messages)
+    fetches = [cmd for cmd in fake.commands if cmd[0] == "FETCH"]
+    assert len(page.messages) == 1000
+    assert len(fetches) >= 3
+    assert saved
+    assert max(saved) <= IMAP_FETCH_CHUNK
+    backend.disconnect()
+
+
+def test_sparse_uids_still_page_without_search_all():
+    messages = [
+        FakeImapMessage(uid, f"S <s{uid}@example.com>", f"M{uid}", "Sat, 20 Dec 2026 10:00:00 +0000", 100, "b", uid)
+        for uid in (10, 40, 90, 200, 450, 900)
+    ]
+    fake = FakeIMAP(messages)
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.example.com",
+        imap_factory=lambda: fake,
     )
-    # Reconnect cleared the cache, so the next Load More searches again.
-    assert searches_after == searches_before + 1
-    assert backend._uid_cache
+    backend.connect()
+    first = backend.fetch_page(FolderId.SPAM, page_size=2)
+    assert [m.msg_id for m in first.messages] == ["900", "450"]
+    second = backend.fetch_page(FolderId.SPAM, page_size=2, cursor=first.cursor)
+    assert [m.msg_id for m in second.messages] == ["200", "90"]
+    third = backend.fetch_page(FolderId.SPAM, page_size=2, cursor=second.cursor)
+    assert [m.msg_id for m in third.messages] == ["40", "10"]
+    assert third.cursor.complete is True
+    assert all("ALL" not in item for item in _uid_search_criteria(fake))
+    backend.disconnect()
+
+
+def test_refresh_new_mail_empty_result_does_not_reload_newest_page():
+    fake = FakeIMAP(_many(4))
+    backend = ImapBackend(
+        username="user@gmail.com",
+        password="app-password",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    first = backend.fetch_page(FolderId.SPAM, page_size=4)
+    assert first.cursor.newest_uid == "4"
+    refreshed = backend.fetch_page(
+        FolderId.SPAM,
+        page_size=4,
+        cursor=first.cursor,
+        newer_than_uid=first.cursor.newest_uid,
+    )
+    assert refreshed.messages == []
+    assert refreshed.cursor.complete is True
+    backend.disconnect()
+
+
+def test_highest_uid_falls_back_when_sequence_fetch_fails():
+    fake = FakeIMAP(_many(5))
+    original_fetch = fake.fetch
+
+    def flaky_fetch(message_set, spec):
+        if spec == "(UID)":
+            raise OSError("socket error: connection reset")
+        return original_fetch(message_set, spec)
+
+    fake.fetch = flaky_fetch  # type: ignore[method-assign]
+    backend = ImapBackend(
+        username="user@example.com",
+        password="secret",
+        host="imap.example.com",
+        imap_factory=lambda: fake,
+    )
+    backend.connect()
+    first = backend.fetch_page(FolderId.SPAM, page_size=3)
+    fake.messages.append(
+        FakeImapMessage(6, "New <new@example.com>", "New", "Sat, 20 Dec 2026 10:00:00 +0000", 100, "b", 2006)
+    )
+    fake._rebuild_index()
+    refreshed = backend.fetch_page(
+        FolderId.SPAM,
+        page_size=3,
+        cursor=first.cursor,
+        newer_than_uid=first.cursor.newest_uid,
+    )
+    assert [m.msg_id for m in refreshed.messages] == ["6"]
     backend.disconnect()
 
 

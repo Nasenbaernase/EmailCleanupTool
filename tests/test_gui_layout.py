@@ -29,10 +29,10 @@ def test_controller_structure_without_gui(controller):
     assert hasattr(controller, "cached_sender_groups")
     assert hasattr(controller, "resolve_delete_ids")
     assert controller.indexed_count() >= 25
-    ids = controller.resolve_delete_ids(
+    resolved = controller.resolve_delete_ids(
         ["promo@deals-blast.example"], DeleteScope.ALL_IN_FOLDER
     )
-    assert ids
+    assert resolved.ids
 
 
 def test_three_pane_layout_columns_and_toolbar(cache_path):
@@ -79,10 +79,14 @@ def test_three_pane_layout_columns_and_toolbar(cache_path):
     assert len(children) >= 9
     first_sender = children[1]
     values = app.sender_tree.item(first_sender, "values")
-    assert values[3].endswith(" MB")
+    assert values[3].endswith(" MB") or values[3].endswith(" KB")
 
     app.sender_tree.selection_set(first_sender)
     app._on_sender_selected()
+    deadline = __import__("time").time() + 2.0
+    while __import__("time").time() < deadline and not app.message_tree.get_children():
+        root.update()
+        __import__("time").sleep(0.02)
     assert app.message_tree.get_children()
 
     root.destroy()
