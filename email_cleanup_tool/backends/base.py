@@ -1,4 +1,4 @@
-"""Abstract backend interface shared by Demo, IMAP, and Gmail API modes."""
+"""Abstract backend interface shared by Demo, IMAP, and Gmail Google sign-in."""
 
 from __future__ import annotations
 
@@ -14,15 +14,19 @@ CancelCallback = Callable[[], bool]
 class BackendError(Exception):
     """User-facing backend failure. Never include passwords or tokens."""
 
+    def __init__(self, message: str = "", moved_ids: Optional[Sequence[str]] = None) -> None:
+        super().__init__(message)
+        self.moved_ids = [str(item) for item in (moved_ids or [])]
+
 
 class MissingOAuthDependencies(BackendError):
     """Raised when optional Google API packages are not installed."""
 
 
 OAUTH_INSTALL_HINT = (
-    "Gmail API (OAuth 2.0) needs optional packages that are not installed.\n\n"
+    "Gmail (Google sign-in) needs optional packages that are not installed.\n\n"
     "Demo Mode and IMAP (Any Email Host) work with zero third-party packages.\n\n"
-    "To enable OAuth, run:\n"
+    "To enable Google sign-in, run:\n"
     "    pip install -r requirements-oauth.txt\n\n"
     "Then follow docs/GMAIL_OAUTH_SETUP.md to create a Desktop credentials.json file."
 )
@@ -32,7 +36,6 @@ def oauth_packages_available() -> bool:
     try:
         import google.auth  # noqa: F401
         import google_auth_oauthlib  # noqa: F401
-        import googleapiclient  # noqa: F401
         return True
     except ImportError:
         return False
@@ -77,8 +80,15 @@ class SpamBackend(ABC):
         progress: Optional[ProgressCallback] = None,
         cancelled: Optional[CancelCallback] = None,
         newer_than_uid: Optional[str] = None,
+        skip_ids: Optional[set[str]] = None,
+        on_messages: Optional[Callable[[Sequence[SpamMessage]], None]] = None,
     ) -> PageResult:
-        """Fetch one page of header-only metadata, newest first."""
+        """Fetch one page of header-only metadata, newest first.
+
+        ``skip_ids`` are already cached and must not be downloaded again.
+        ``on_messages`` is invoked as each chunk arrives so the controller
+        can persist progress before the page finishes.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -106,6 +116,7 @@ class SpamBackend(ABC):
         mode: DeleteMode,
         progress: Optional[ProgressCallback] = None,
         cancelled: Optional[CancelCallback] = None,
+        expected_uidvalidity: str = "",
     ) -> "DeleteResult":
         raise NotImplementedError
 

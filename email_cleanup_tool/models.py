@@ -1,7 +1,7 @@
 """Shared data models for messages, senders, paging, and deletion.
 
 The GUI, controller, cache, and backends all speak these dataclasses so a
-Demo mailbox, IMAP session, or Gmail API client can be swapped without
+Demo mailbox, IMAP session, or Gmail Google sign-in backend can be swapped without
 changing the rest of the app.
 """
 
@@ -158,11 +158,23 @@ class IdPage:
 
 
 @dataclass
+class ResolvedDelete:
+    """Message ids plus the folder context they were resolved in."""
+
+    ids: list[str]
+    folder: FolderId
+    account_key: str
+    uidvalidity: str = ""
+    backend: object = None
+
+
+@dataclass
 class DeleteResult:
     requested: int = 0
     deleted: int = 0
     errors: list[str] = field(default_factory=list)
     deleted_ids: list[str] = field(default_factory=list)
+    moved_ids: list[str] = field(default_factory=list)
     freed_bytes: int = 0
 
     @property
@@ -179,6 +191,7 @@ class SyncState:
     estimated_total: Optional[int] = None
     last_sync_time: str = ""
     complete: bool = False
+    uidvalidity: str = ""
 
 
 @dataclass

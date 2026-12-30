@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from ..headers import parse_from_header, snippet_from_text
 from ..models import (
@@ -166,6 +166,8 @@ class DemoBackend(SpamBackend):
         progress: Optional[ProgressCallback] = None,
         cancelled: Optional[CancelCallback] = None,
         newer_than_uid: Optional[str] = None,
+        skip_ids: Optional[set[str]] = None,
+        on_messages: Optional[Callable[[Sequence[SpamMessage]], None]] = None,
     ) -> PageResult:
         self._require()
         items = self._sorted(folder)
@@ -180,31 +182,37 @@ class DemoBackend(SpamBackend):
         page = items[offset : offset + page_size]
         loaded = 0
         delivered: list[SpamMessage] = []
+        cached = set(skip_ids or [])
         for message in page:
             if cancelled and cancelled():
                 break
-            delivered.append(
-                SpamMessage(
-                    msg_id=message.msg_id,
-                    sender_email=message.sender_email,
-                    display_name=message.display_name,
-                    subject=message.subject,
-                    date=message.date,
-                    date_raw=message.date_raw,
-                    from_raw=message.from_raw,
-                    snippet="",
-                    body="",
-                    body_loaded=False,
-                    size_bytes=message.size_bytes,
-                )
+            if message.msg_id in cached:
+                loaded += 1
+                continue
+            item = SpamMessage(
+                msg_id=message.msg_id,
+                sender_email=message.sender_email,
+                display_name=message.display_name,
+                subject=message.subject,
+                date=message.date,
+                date_raw=message.date_raw,
+                from_raw=message.from_raw,
+                snippet="",
+                body="",
+                body_loaded=False,
+                size_bytes=message.size_bytes,
             )
+            delivered.append(item)
             loaded += 1
+            if on_messages:
+                on_messages([item])
             if progress:
                 progress(f"Loaded {offset + loaded} / {len(items)}...", offset + loaded, len(items))
-        next_offset = offset + len(delivered)
+        consumed = loaded if (cancelled and cancelled()) else len(page)
+        next_offset = offset + consumed
         complete = next_offset >= len(items) or bool(newer_than_uid)
         newest = items[0].msg_id if items else (cursor.newest_uid if cursor else None)
-        oldest = delivered[-1].msg_id if delivered else (cursor.oldest_uid if cursor else None)
+        oldest = page[consumed - 1].msg_id if consumed else (cursor.oldest_uid if cursor else None)
         return PageResult(
             messages=delivered,
             cursor=PageCursor(
@@ -221,6 +229,30 @@ class DemoBackend(SpamBackend):
     def get_message_body(self, folder: FolderId, msg_id: str) -> str:
         self._require()
         return self._bodies.get(msg_id, "")
+
+    def folder_uidvalidity(self, folder: FolderId) -> str:
+        self._require()
+        return "1"
+
+    def existing_uids(self, folder: FolderId, msg_ids: Sequence[str]) -> set[str]:
+        self._require()
+        present = {message.msg_id for message in self._folders[folder]}
+        return {str(msg_id) for msg_id in msg_ids if str(msg_id) in present}
+
+    def fetch_headers_for_uids(self, folder: FolderId, msg_ids: Sequence[str]) -> list[SpamMessage]:
+        self._require()
+        wanted = {str(msg_id) for msg_id in msg_ids}
+        return [message for message in self._folders[folder] if message.msg_id in wanted]
+
+    def search_uids_in_range(self, folder: FolderId, low: int, high: int) -> set[int]:
+        self._require()
+        found: set[int] = set()
+        for message in self._folders[folder]:
+            if str(message.msg_id).isdigit():
+                uid = int(message.msg_id)
+                if int(low) <= uid <= int(high):
+                    found.add(uid)
+        return found
 
     def search_sender_ids(
         self,
@@ -251,8 +283,14 @@ class DemoBackend(SpamBackend):
         mode: DeleteMode,
         progress: Optional[ProgressCallback] = None,
         cancelled: Optional[CancelCallback] = None,
+        expected_uidvalidity: str = "",
     ) -> DeleteResult:
         self._require()
+        if expected_uidvalidity and expected_uidvalidity != self.folder_uidvalidity(folder):
+            raise RuntimeError(
+                "The folder's UIDVALIDITY changed or could not be verified. "
+                "Refresh the folder before deleting so stale message ids are not used."
+            )
         wanted = list(dict.fromkeys(msg_ids))
         result = DeleteResult(requested=len(wanted))
         remaining: list[SpamMessage] = []

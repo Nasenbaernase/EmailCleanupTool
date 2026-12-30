@@ -7,7 +7,7 @@ from .base import (
     oauth_packages_available,
 )
 from .demo import DemoBackend
-from .gmail_api import GmailApiBackend
+from .gmail_imap import GmailImapOAuthBackend
 from .imap import ImapBackend, ImapGmailBackend
 
 __all__ = [
@@ -15,7 +15,7 @@ __all__ = [
     "MissingOAuthDependencies",
     "SpamBackend",
     "DemoBackend",
-    "GmailApiBackend",
+    "GmailImapOAuthBackend",
     "ImapBackend",
     "ImapGmailBackend",
     "oauth_packages_available",

@@ -123,7 +123,8 @@ def test_move_uses_uid_move_when_advertised_otherwise_copy_expunge():
     backend2.delete_ids(FolderId.SPAM, ["8"], DeleteMode.TRASH)
     assert any(cmd[0] == "UID" and cmd[1] == "COPY" for cmd in fake_copy.commands)
     assert any(cmd[0] == "UID" and cmd[1] == "STORE" for cmd in fake_copy.commands)
-    assert any(cmd[0] == "EXPUNGE" for cmd in fake_copy.commands)
+    assert any(cmd[0] == "UID" and cmd[1] == "EXPUNGE" for cmd in fake_copy.commands)
+    assert not any(cmd[0] == "EXPUNGE" for cmd in fake_copy.commands)
     backend2.disconnect()
 
 

@@ -1,74 +1,45 @@
-"""Testable helpers for server-side search strings and delete batching.
+"""Testable helpers for IMAP search strings and delete batching.
 
-These functions keep Gmail API / IMAP query construction in one place so unit
-tests can assert the exact `q=`, label scope, `UID SEARCH FROM`, and chunk sizes
-without talking to the network.
+These functions keep IMAP query construction in one place so unit tests can
+assert ``UID SEARCH FROM`` and chunk sizes without talking to the network.
 """
 
 from __future__ import annotations
 
 from typing import Iterable, Iterator, Sequence
 
-from .models import FolderId
-
-# Gmail API batchModify / batchDelete accept at most 1,000 IDs per request.
-GMAIL_DELETE_BATCH = 1000
 # IMAP UID sets are kept smaller so a single STORE/COPY command stays reliable.
 IMAP_DELETE_BATCH = 100
-IMAP_FETCH_CHUNK = 80
+# Header-only FETCH chunks. 400 UIDs keeps each command modest while cutting
+# round trips versus the old 80-UID batches on large Gmail mailboxes.
+IMAP_FETCH_CHUNK = 400
+# Later IMAP pages search a bounded UID window instead of every remaining UID.
+# The span grows when UIDs are sparse, but stays small enough that one SEARCH
+# response cannot approach imaplib's default 1,000,000-byte line limit.
+IMAP_UID_SEARCH_SPAN = 2000
+IMAP_UID_SEARCH_SPAN_MAX = 20000
 
 
-def gmail_from_query(sender_email: str) -> str:
-    """Build the Gmail search query that matches one normalized sender."""
-    address = (sender_email or "").strip()
-    return f"from:{address}"
+def imap_quote(value: str) -> str:
+    """Quote an IMAP string and escape backslash and double-quote.
 
-
-def gmail_list_kwargs(
-    folder: FolderId | str,
-    *,
-    sender_email: str | None = None,
-    page_token: str | None = None,
-    page_size: int = 500,
-) -> dict:
-    """Keyword arguments for ``users.messages.list`` scoped to one folder.
-
-    When ``sender_email`` is set, the list is further restricted with
-    ``q="from:<email>"`` so a 500,000-message Inbox never has to be downloaded
-    just to wipe one sender.
+    Control characters, including CR and LF, are rejected so a search string
+    cannot break out of the quoted atom.
     """
-    label = folder.value if isinstance(folder, FolderId) else str(folder)
-    kwargs: dict = {
-        "userId": "me",
-        "labelIds": [label],
-        "maxResults": max(1, min(int(page_size), 500)),
-    }
-    if sender_email:
-        kwargs["q"] = gmail_from_query(sender_email)
-    if page_token:
-        kwargs["pageToken"] = page_token
-    return kwargs
-
-
-def gmail_trash_modify_body(msg_ids: Sequence[str], folder: FolderId | str) -> dict:
-    """Body for ``batchModify`` that moves messages to Trash."""
-    label = folder.value if isinstance(folder, FolderId) else str(folder)
-    return {
-        "ids": list(msg_ids),
-        "addLabelIds": ["TRASH"],
-        "removeLabelIds": [label],
-    }
-
-
-def gmail_permanent_delete_body(msg_ids: Sequence[str]) -> dict:
-    """Body for ``batchDelete`` (requires the full ``https://mail.google.com/`` scope)."""
-    return {"ids": list(msg_ids)}
+    text = value or ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("IMAP search text cannot contain control characters.")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def imap_from_search(sender_email: str) -> str:
-    """IMAP ``UID SEARCH`` criteria for one sender address."""
-    quoted = (sender_email or "").replace('"', "").strip()
-    return f'FROM "{quoted}"'
+    """IMAP ``UID SEARCH`` criteria for one sender address.
+
+    IMAP ``FROM`` is a substring match over the whole header, so callers must
+    still verify the parsed address before deleting.
+    """
+    return f"FROM {imap_quote((sender_email or '').strip())}"
 
 
 def chunk_ids(msg_ids: Sequence[str] | Iterable[str], size: int) -> Iterator[list[str]]:

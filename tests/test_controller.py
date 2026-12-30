@@ -70,9 +70,10 @@ def test_delete_loaded_and_all_in_folder_cleans_cache(controller):
     sender = "promo@deals-blast.example"
     loaded_ids = controller.loaded_ids_for_senders([sender])
     # The newest page may or may not include this sender; fall back to ALL.
-    ids = controller.resolve_delete_ids([sender], DeleteScope.ALL_IN_FOLDER)
+    resolved = controller.resolve_delete_ids([sender], DeleteScope.ALL_IN_FOLDER)
+    ids = resolved.ids
     assert ids
-    result = controller.delete_messages(ids, DeleteMode.TRASH)
+    result = controller.delete_messages(resolved, DeleteMode.TRASH)
     assert result.deleted == len(ids)
     assert controller.loaded_ids_for_senders([sender]) == []
     _ = loaded_ids

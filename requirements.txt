@@ -1,3 +1,3 @@
 # Core app uses only the Python standard library (tkinter, imaplib, sqlite3, email).
-# Optional Gmail API OAuth packages:
+# Optional Gmail Google sign-in packages:
 #   pip install -r requirements-oauth.txt

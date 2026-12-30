@@ -6,8 +6,8 @@ Build on Windows from the repository root:
     pyinstaller --clean --noconfirm packaging\\email_cleanup_tool.spec
 
 The result is ``dist\\EmailCleanupTool.exe`` (no console window).
-Optional Gmail API packages are bundled when they are installed in the
-build environment so OAuth works inside the standalone executable.
+Optional Google OAuth packages are bundled when they are installed in the
+build environment so Gmail Google sign-in works inside the standalone executable.
 """
 
 from pathlib import Path
@@ -36,7 +36,6 @@ datas = []
 # builds still succeed, and OAuth is included when requirements-oauth.txt
 # was installed before PyInstaller ran.
 _OPTIONAL_PACKAGES = (
-    "googleapiclient",
     "google_auth_oauthlib",
     "google.auth",
     "google.oauth2",
@@ -53,12 +52,6 @@ for package in _OPTIONAL_PACKAGES:
         datas += collect_data_files(package)
     except Exception:
         pass
-
-# Discovery documents used by googleapiclient.discovery.build("gmail", "v1").
-try:
-    datas += collect_data_files("googleapiclient.discovery_cache")
-except Exception:
-    pass
 
 a = Analysis(
     [str(ROOT / "run.py")],
