@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -32,6 +33,66 @@ ALL_SENDERS_IID = "__all_senders__"
 # Coalesce those refreshes and paint at most this often while a load runs.
 VIEW_REFRESH_MIN_INTERVAL_S = 0.4
 SEARCH_DEBOUNCE_MS = 200
+# Progressbar paints are cheap, but a 500k preload can post thousands of
+# updates. Keep the latest numbers and redraw at most this often.
+PROGRESS_BAR_MIN_INTERVAL_S = 0.08
+_LOADED_PROGRESS_RE = re.compile(r"Loaded\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+_DELETED_PROGRESS_RE = re.compile(r"Deleted\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+
+
+def _as_nonneg_int(value) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def progress_bar_percent(current, total) -> Optional[float]:
+    """Return 0-100 when a positive total is known, otherwise None."""
+    current_n = _as_nonneg_int(current) or 0
+    total_n = _as_nonneg_int(total)
+    if not total_n:
+        return None
+    if current_n > total_n:
+        current_n = total_n
+    return 100.0 * current_n / total_n
+
+
+def bar_counts_from_progress(
+    message: str,
+    current,
+    total,
+    *,
+    mode: str = "",
+    indexed: Optional[int] = None,
+    folder_total: Optional[int] = None,
+) -> tuple[Optional[int], Optional[int]]:
+    """Choose the numerator and denominator for the graphical progress bar.
+
+    Pre-load Index uses indexed headers versus the folder size when that size
+    is known. IMAP reports the folder EXISTS count as ``total`` even while a
+    single page is downloading, so Refresh / Load More prefer the
+    ``Loaded X / Y`` page counts already shown in the status line.
+    """
+    if mode == "preload":
+        numerator = _as_nonneg_int(indexed)
+        if numerator is None:
+            numerator = _as_nonneg_int(current) or 0
+        denominator = _as_nonneg_int(folder_total) or _as_nonneg_int(total)
+        if denominator and numerator > denominator:
+            denominator = numerator
+        return numerator, denominator
+
+    loaded = _LOADED_PROGRESS_RE.search(message or "")
+    if loaded:
+        return int(loaded.group(1)), int(loaded.group(2))
+    deleted = _DELETED_PROGRESS_RE.search(message or "")
+    if deleted:
+        return int(deleted.group(1)), int(deleted.group(2))
+    return _as_nonneg_int(current), _as_nonneg_int(total)
 
 
 class SpamCleanerApp:
@@ -67,6 +128,11 @@ class SpamCleanerApp:
         self._painted_folder = None
         self._painted_account = ""
         self._search_after: Optional[str] = None
+        self._progress_mode = ""
+        self._progress_bar_shown = False
+        self._progress_bar_indeterminate = False
+        self._last_progress_bar_paint = 0.0
+        self._pending_progress_bar: Optional[tuple[Optional[int], Optional[int]]] = None
 
         self.folder_var = tk.StringVar(value="Inbox")
         self.page_size_var = tk.StringVar(value=str(DEFAULT_PAGE_SIZE))
@@ -77,13 +143,15 @@ class SpamCleanerApp:
         self.progress_var = tk.StringVar(value="")
 
         self._build_toolbar()
-        self._build_panes()
         self._build_status()
+        self._build_progress_bar()
+        self._build_panes()
         self._bind_shortcuts()
         self.search_var.trace_add("write", self._on_search_typed)
         self.root.after(80, self._poll_queue)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._set_busy(False)
+        self._hide_progress_bar()
         self._update_status()
 
     # ------------------------------------------------------------------ UI
@@ -168,6 +236,7 @@ class SpamCleanerApp:
     def _build_panes(self) -> None:
         outer = ttk.PanedWindow(self.root, orient="horizontal")
         outer.pack(fill="both", expand=True, padx=6, pady=(0, 4))
+        self._panes = outer
 
         left = ttk.Frame(outer)
         right = ttk.PanedWindow(outer, orient="vertical")
@@ -258,8 +327,22 @@ class SpamCleanerApp:
     def _build_status(self) -> None:
         bar = ttk.Frame(self.root, style="Status.TFrame", padding=(8, 4))
         bar.pack(side="bottom", fill="x")
+        self._status_bar = bar
         ttk.Label(bar, textvariable=self.status_var, style="Status.TLabel").pack(side="left")
         ttk.Label(bar, textvariable=self.progress_var, style="Status.TLabel").pack(side="right")
+
+    def _build_progress_bar(self) -> None:
+        wrap = ttk.Frame(self.root, style="Status.TFrame", padding=(8, 2))
+        self._progress_bar_frame = wrap
+        self.progress_bar = ttk.Progressbar(
+            wrap,
+            orient="horizontal",
+            mode="determinate",
+            maximum=100,
+            value=0,
+        )
+        self.progress_bar.pack(fill="x")
+        # Hidden until a load or delete starts.
 
     def _bind_shortcuts(self) -> None:
         self.root.bind("<F5>", lambda _e: self.refresh_new_mail())
@@ -584,6 +667,8 @@ class SpamCleanerApp:
     def _poll_queue(self) -> None:
         saw_refresh = False
         force_refresh = False
+        latest_progress = None
+        saw_progress = False
         try:
             while True:
                 kind, payload = self._ui_queue.get_nowait()
@@ -592,14 +677,22 @@ class SpamCleanerApp:
                     self._apply_loaded_body(cache_key, msg_id, body)
                     continue
                 if kind == "progress":
-                    self.progress_var.set(payload)
-                elif kind == "done":
+                    latest_progress = payload
+                    saw_progress = True
+                    continue
+                if saw_progress:
+                    self._apply_progress_payload(latest_progress)
+                    latest_progress = None
+                    saw_progress = False
+                if kind == "done":
                     self._set_busy(False)
                     self.progress_var.set(payload or "")
+                    self._hide_progress_bar()
                     force_refresh = True
                 elif kind == "error":
                     self._set_busy(False)
                     self.progress_var.set("")
+                    self._hide_progress_bar()
                     messagebox.showerror("Operation failed", str(payload), parent=self.root)
                     force_refresh = True
                 elif kind == "info":
@@ -612,6 +705,10 @@ class SpamCleanerApp:
                     self._finish_background_view_refresh()
         except queue.Empty:
             pass
+        if saw_progress:
+            self._apply_progress_payload(latest_progress)
+        elif self._pending_progress_bar is not None and self._busy:
+            self._paint_progress_bar(*self._pending_progress_bar)
         if force_refresh:
             # Paint the finished state off the Tk thread, with the same
             # stale-result checks as other background refreshes.
@@ -633,6 +730,9 @@ class SpamCleanerApp:
         self._cancel.clear()
         self._set_busy(True)
         self.progress_var.set("Working…")
+        self._last_progress_bar_paint = 0.0
+        self._pending_progress_bar = None
+        self._show_progress_bar(indeterminate=True)
 
         def runner() -> None:
             try:
@@ -654,7 +754,110 @@ class SpamCleanerApp:
         # Prefer the live "Loaded X / Y..." phrasing from backends.
         if total and "Loaded" not in message:
             text = f"Loaded {current} / {total}..."
-        self._ui_queue.put(("progress", text if "Loaded" in message or "/" in message else text))
+        indexed = None
+        folder_total = None
+        if self._progress_mode == "preload":
+            try:
+                indexed = self.controller.indexed_count()
+                state = self.controller.sync_state()
+                if state and state.estimated_total:
+                    folder_total = int(state.estimated_total)
+            except Exception:
+                indexed = None
+                folder_total = None
+        bar_current, bar_total = bar_counts_from_progress(
+            message,
+            current,
+            total,
+            mode=self._progress_mode,
+            indexed=indexed,
+            folder_total=folder_total,
+        )
+        self._ui_queue.put(
+            (
+                "progress",
+                {
+                    "text": text if "Loaded" in message or "/" in message else text,
+                    "current": bar_current,
+                    "total": bar_total,
+                },
+            )
+        )
+
+    def _apply_progress_payload(self, payload) -> None:
+        if isinstance(payload, dict):
+            self.progress_var.set(payload.get("text") or "")
+            if self._busy:
+                self._paint_progress_bar(payload.get("current"), payload.get("total"))
+            return
+        self.progress_var.set(payload)
+
+    def _show_progress_bar(self, *, indeterminate: bool = False) -> None:
+        if not self._progress_bar_shown:
+            # Insert above the expanding panes so the bar actually gets height.
+            # Packing after the panes leaves no cavity and the bar stays unmapped.
+            self._progress_bar_frame.pack(side="bottom", fill="x", before=self._panes)
+            self._progress_bar_shown = True
+        if indeterminate:
+            self._set_progress_bar_indeterminate(True)
+        self.root.update_idletasks()
+
+    def _hide_progress_bar(self) -> None:
+        self._pending_progress_bar = None
+        self._progress_mode = ""
+        self._set_progress_bar_indeterminate(False)
+        try:
+            self.progress_bar.configure(mode="determinate", maximum=100, value=0)
+        except tk.TclError:
+            pass
+        if self._progress_bar_shown:
+            self._progress_bar_frame.pack_forget()
+            self._progress_bar_shown = False
+
+    def _set_progress_bar_indeterminate(self, enabled: bool) -> None:
+        if enabled:
+            if not self._progress_bar_indeterminate:
+                try:
+                    self.progress_bar.stop()
+                except tk.TclError:
+                    pass
+                self.progress_bar.configure(mode="indeterminate", maximum=100)
+                self.progress_bar.start(12)
+                self._progress_bar_indeterminate = True
+            return
+        if self._progress_bar_indeterminate:
+            try:
+                self.progress_bar.stop()
+            except tk.TclError:
+                pass
+            self._progress_bar_indeterminate = False
+        try:
+            self.progress_bar.configure(mode="determinate", maximum=100)
+        except tk.TclError:
+            pass
+
+    def _paint_progress_bar(self, current, total) -> None:
+        now = time.monotonic()
+        percent = progress_bar_percent(current, total)
+        # Always paint the first determinate value and the final 100% so a
+        # short Demo load still shows movement. Intermediate paints wait.
+        final = percent is not None and percent >= 100.0
+        if (
+            self._last_progress_bar_paint
+            and not final
+            and (now - self._last_progress_bar_paint) < PROGRESS_BAR_MIN_INTERVAL_S
+        ):
+            self._pending_progress_bar = (current, total)
+            return
+        self._pending_progress_bar = None
+        self._last_progress_bar_paint = now
+        if not self._progress_bar_shown:
+            self._show_progress_bar(indeterminate=percent is None)
+        if percent is None:
+            self._set_progress_bar_indeterminate(True)
+            return
+        self._set_progress_bar_indeterminate(False)
+        self.progress_bar.configure(mode="determinate", maximum=100, value=percent)
 
     def cancel_work(self) -> None:
         if self._busy:
@@ -707,6 +910,7 @@ class SpamCleanerApp:
                 )
             self._request_refresh()
 
+        self._progress_mode = "load"
         self._run_background(work, "Connected")
 
     def _clear_message_pane(self) -> None:
@@ -813,6 +1017,7 @@ class SpamCleanerApp:
                         time_budget_s=1.0,
                     )
 
+        self._progress_mode = "load"
         self._run_background(work, "Refreshed")
 
     def load_more(self) -> None:
@@ -828,6 +1033,7 @@ class SpamCleanerApp:
                 on_saved=self._request_refresh,
             )
 
+        self._progress_mode = "load"
         self._run_background(work, "Page loaded")
 
     def preload_index(self) -> None:
@@ -842,6 +1048,7 @@ class SpamCleanerApp:
                 on_saved=self._request_refresh,
             )
 
+        self._progress_mode = "preload"
         self._run_background(work, "Pre-load finished")
 
     # --------------------------------------------------------------- views
@@ -1058,10 +1265,12 @@ class SpamCleanerApp:
                 summary += "\n\nErrors:\n" + "\n".join(result.errors)
             self._ui_queue.put(("info", summary))
 
+        self._progress_mode = "delete"
         self._run_background(work, "Deletion finished")
 
     def _on_close(self) -> None:
         self._cancel.set()
+        self._hide_progress_bar()
         backend = self.controller.backend
         self.controller.backend = None
         self.root.destroy()

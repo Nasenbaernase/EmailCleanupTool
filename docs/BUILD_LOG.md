@@ -725,3 +725,37 @@ python3 -m pytest --override-ini addopts= -q
 ```
 
 Result: **178 passed**.
+
+## Graphical progress bar (2026-12-31)
+
+The owner asked for a visible progress bar while headers load and while mail is deleted. Until now the window only printed progress in the status line, for example `Loaded 400 / 500000...` or `Deleted 7 / 20...`. A long Pre-load Index of a large folder was hard to follow from that text alone.
+
+### What changed
+
+A `ttk.Progressbar` now appears just above the status bar whenever Refresh, Load More, Pre-load Index, Connect, or Delete All from Sender(s) is running.
+
+- **Pre-load Index** fills the bar from headers already indexed versus the folder total, when that total is known. If the folder size is not known yet, the bar uses indeterminate mode and moves back and forth.
+- **Refresh** and **Load More** fill the bar from the current page counts already shown in the status line. IMAP reports the whole-folder size as the callback total even while one page is downloading, so the bar uses the `Loaded X / Y` page numbers instead of jumping to a tiny fraction of a 500,000-message folder.
+- **Delete** fills the bar from `Deleted X / Y`.
+- The bar hides and resets when the job finishes, fails, or is cancelled with Stop / Cancel.
+- Worker threads still only put progress on the existing UI queue. The Tk thread paints the bar. Updates are coalesced and throttled so a 500,000-header preload does not flood the window.
+- What gets loaded, fetched, or deleted did not change. Delete safety checks are unchanged.
+
+### Files
+
+- `email_cleanup_tool/ui/app.py` — progress bar widget, queue painting, hide/reset
+- `email_cleanup_tool/ui/styles.py` — bar colors that match the status line
+- `tests/test_progress_bar.py` — mapping, hide/reset, Demo preload and delete
+- `tests/test_gui_layout.py` — toolbar smoke check now also looks for the bar
+- `README.md` — toolbar / large-mailbox notes
+- `docs/ARCHITECTURE.md` — one threading note
+
+### Commands and results
+
+```bash
+sudo apt-get install -y python3-tk python3-pytest
+python3 -m pytest --override-ini addopts= -q
+xvfb-run -a python3 /tmp/progress-bar-check/check_demo_progress.py
+```
+
+Result: **189 passed**, 2 skipped (optional Google packages not installed). The xvfb Demo Mode check showed the bar appear, move from a few percent to 100% during Pre-load Index, move during delete, stay visible after Stop until the job ended, then hide.

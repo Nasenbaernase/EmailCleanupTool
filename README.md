@@ -82,7 +82,8 @@ The layout follows a classic three-pane mail reader:
 2. **Left pane** — **All Senders**, then each unique sender with Count, **Size (MB)**, and Latest Date. Multi-select is supported. Default sort is highest email count; you can also sort by size, date, or name.
 3. **Top-right pane** — messages for the selected sender(s): Subject, From, Date, Size.
 4. **Bottom-right pane** — Subject, From, Date, Size, and a plain-text preview. The body is downloaded only when you click a message.
-5. **Status bar** — backend, folder, indexed count, sender count, total **MB**, and selection summary.
+5. **Progress bar** — a horizontal bar above the status line while headers load (Refresh, Load More, Pre-load Index) or mail is deleted. It fills as work advances, and it hides when the job finishes, fails, or is stopped.
+6. **Status bar** — backend, folder, indexed count, sender count, total **MB**, and selection summary.
 
 Keyboard shortcuts: **F5** refresh, **Delete** bulk-delete, **Ctrl+F** focus the filter, **Esc** stop a running load.
 
@@ -97,7 +98,8 @@ The app never downloads an entire 500,000-message Inbox at once.
 - **Pre-load Index** keeps paging in the background until the folder is fully indexed.
 - When you connect again, cached senders appear immediately, then you can continue indexing.
 - Opening an existing SQLite cache upgrades it automatically. Headers already stored are kept.
-- While Pre-load Index is running, the status line still shows progress, and the sender list updates periodically instead of rebuilding after every 400-header chunk.
+- While Pre-load Index is running, the status line still shows progress, the progress bar tracks indexed headers against the folder total when that total is known, and the sender list updates periodically instead of rebuilding after every 400-header chunk. If the folder size is not known yet, the bar moves back and forth until a total is available.
+- Refresh, Load More, and Delete All from Sender(s) use the same bar. Delete progress follows the deleted count, for example 7 of 20.
 - Later Load More / Pre-load pages ask IMAP for a small UID window, not every remaining message in the folder.
 - Quick Filter waits briefly after typing, then searches the local cache.
 - Gmail IMAP downloads headers and sizes only (`BODY.PEEK`), so messages are not marked read and bandwidth stays well below Gmail’s roughly 2,500 MB/day IMAP download limit for header indexing.
