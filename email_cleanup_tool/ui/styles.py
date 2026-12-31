@@ -56,4 +56,13 @@ def apply_style(root: tk.Tk) -> ttk.Style:
     style.configure("TPanedwindow", background=COLORS["border"])
     style.configure("TLabelframe", background=COLORS["bg"])
     style.configure("TLabelframe.Label", background=COLORS["bg"], foreground=COLORS["muted"])
+    style.configure(
+        "Horizontal.TProgressbar",
+        troughcolor=COLORS["status"],
+        background=COLORS["accent"],
+        bordercolor=COLORS["border"],
+        lightcolor=COLORS["accent"],
+        darkcolor=COLORS["accent"],
+        thickness=12,
+    )
     return style

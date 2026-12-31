@@ -81,7 +81,7 @@ Until the folder index is complete, Refresh keeps loading the next older window.
 - Tk runs on the main thread only.
 - Connect, page fetch, pre-load, body download, search, and delete run on daemon worker threads.
 - Workers push `progress` / `done` / `error` / `refresh` tuples onto a queue.
-- `SpamCleanerApp._poll_queue` drains that queue with `root.after` and updates widgets. Many `refresh` events from one poll are collapsed into one background view refresh.
+- `SpamCleanerApp._poll_queue` drains that queue with `root.after` and updates widgets. Many `refresh` events from one poll are collapsed into one background view refresh. Progress payloads also move a `ttk.Progressbar` on the Tk thread. Pre-load Index uses indexed headers versus the folder total when that total is known; otherwise the bar is indeterminate. The bar hides when work finishes, fails, or is cancelled.
 - A `threading.Event` implements Stop / Cancel.
 - The SQLite cache uses `check_same_thread=False` plus a re-entrant lock.
 

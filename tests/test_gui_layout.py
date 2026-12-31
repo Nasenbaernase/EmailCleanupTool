@@ -54,6 +54,8 @@ def test_three_pane_layout_columns_and_toolbar(cache_path):
     assert app.btn_preload.cget("text") == "Pre-load Index"
     assert app.btn_stop.cget("text") == "Stop / Cancel"
     assert "Delete All from Sender" in app.btn_delete.cget("text")
+    assert app.progress_bar.winfo_class() == "TProgressbar"
+    assert str(app.progress_bar.cget("orient")) == "horizontal"
 
     # Sender pane columns, including Size (MB)
     sender_cols = app.sender_tree.cget("columns")
