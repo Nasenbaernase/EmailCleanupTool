@@ -204,6 +204,61 @@ def refresh_credentials(creds: Any, token_path: str, request: Any = None) -> Any
     return creds
 
 
+def saved_token_can_reconnect(
+    credentials_path: str,
+    token_path: Optional[str] = None,
+    *,
+    credentials_cls: Any = None,
+    request_cls: Any = None,
+) -> bool:
+    """True when Gmail can reconnect without opening a browser.
+
+    A currently valid token is enough. An expired token with a refresh token
+    is refreshed here. If refresh fails, the caller should ask the user to
+    Connect instead of opening the consent page on startup.
+    """
+    if not _oauth_ready() and credentials_cls is None:
+        return False
+    cred_file = Path(credentials_path).expanduser() if credentials_path else None
+    if cred_file is None or not cred_file.is_file():
+        return False
+    token_file = Path(token_path).expanduser() if token_path else default_imap_token_path(credentials_path)
+    if not token_file.is_file():
+        return False
+    recorded = recorded_token_scopes(token_file)
+    if SCOPE_FULL not in recorded:
+        return False
+    if credentials_cls is None or request_cls is None:
+        try:
+            from google.auth.transport.requests import Request
+            from google.oauth2.credentials import Credentials
+        except ImportError:
+            return False
+        credentials_cls = credentials_cls or Credentials
+        request_cls = request_cls or Request
+    try:
+        creds = credentials_cls.from_authorized_user_file(str(token_file))
+    except TypeError:
+        try:
+            creds = credentials_cls.from_authorized_user_file(str(token_file), list(recorded))
+        except Exception:
+            return False
+    except Exception:
+        return False
+    if not creds or not token_has_full_mail_scope(creds):
+        return False
+    if getattr(creds, "valid", False) and not access_token_needs_refresh(creds):
+        return True
+    if not getattr(creds, "refresh_token", None):
+        return False
+    try:
+        creds.refresh(request_cls())
+        _write_token(token_file, creds)
+        return True
+    except Exception:
+        return False
+
+
 def access_token_needs_refresh(creds: Any, skew_seconds: int = 120) -> bool:
     """True when the access token is missing, expired, or about to expire."""
     if creds is None:

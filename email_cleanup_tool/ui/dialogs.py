@@ -20,25 +20,40 @@ SECURITY_VALUES = {"SSL/TLS": "ssl", "STARTTLS": "starttls"}
 class ConnectionDialog(tk.Toplevel):
     """Collect Demo / IMAP / OAuth settings. Password characters stay masked."""
 
-    def __init__(self, master: tk.Misc, initial_folder: FolderId = FolderId.INBOX) -> None:
+    def __init__(
+        self,
+        master: tk.Misc,
+        initial_folder: FolderId = FolderId.INBOX,
+        initial: Optional[dict] = None,
+    ) -> None:
         super().__init__(master)
         self.title("Connect / Account")
         self.resizable(False, False)
         self.result: Optional[dict] = None
+        self.forgot = False
         self.transient(master)
         self.grab_set()
 
-        self.mode = tk.StringVar(value="Demo Mode")
-        self.folder = tk.StringVar(value=initial_folder.label)
-        self.preset = tk.StringVar(value="Gmail")
-        self.host = tk.StringVar(value="imap.gmail.com")
-        self.port = tk.StringVar(value="993")
-        self.security = tk.StringVar(value="SSL/TLS")
-        self.email = tk.StringVar()
+        saved = initial or {}
+        self._saved_host = bool(saved.get("host"))
+        saved_mode = str(saved.get("mode") or "Demo Mode")
+        saved_folder = str(saved.get("folder") or initial_folder.label)
+        if saved_folder.upper() == "SPAM":
+            saved_folder = "Spam"
+        elif saved_folder.upper() == "INBOX":
+            saved_folder = "Inbox"
+        self.mode = tk.StringVar(value=saved_mode if saved_mode else "Demo Mode")
+        self.folder = tk.StringVar(value=saved_folder or initial_folder.label)
+        self.preset = tk.StringVar(value=str(saved.get("preset") or "Gmail"))
+        self.host = tk.StringVar(value=str(saved.get("host") or "imap.gmail.com"))
+        self.port = tk.StringVar(value=str(saved.get("port") or "993"))
+        security_value = str(saved.get("security") or "ssl")
+        self.security = tk.StringVar(value=SECURITY_LABELS.get(security_value, "SSL/TLS"))
+        self.email = tk.StringVar(value=str(saved.get("username") or saved.get("email") or ""))
         self.password = tk.StringVar()
-        self.spam_folder = tk.StringVar()
-        self.trash_folder = tk.StringVar()
-        self.credentials = tk.StringVar()
+        self.spam_folder = tk.StringVar(value=str(saved.get("spam_folder") or ""))
+        self.trash_folder = tk.StringVar(value=str(saved.get("trash_folder") or ""))
+        self.credentials = tk.StringVar(value=str(saved.get("credentials") or ""))
 
         body = ttk.Frame(self, padding=14)
         body.grid(row=0, column=0, sticky="nsew")
@@ -123,8 +138,10 @@ class ConnectionDialog(tk.Toplevel):
         buttons.grid(row=13, column=0, columnspan=3, sticky="e", pady=(10, 0))
         ttk.Button(buttons, text="Cancel", command=self._cancel).pack(side="right", padx=(6, 0))
         ttk.Button(buttons, text="Connect", command=self._ok).pack(side="right")
+        ttk.Button(buttons, text="Forget saved account", command=self._forget).pack(side="left")
 
-        self._apply_preset()
+        if not self._saved_host:
+            self._apply_preset()
         self._sync_fields()
         self.bind("<Return>", lambda _e: self._ok())
         self.bind("<Escape>", lambda _e: self._cancel())
@@ -248,6 +265,12 @@ class ConnectionDialog(tk.Toplevel):
             payload["credentials"] = path
         self.password.set("")
         self.result = payload
+        self.destroy()
+
+    def _forget(self) -> None:
+        self.password.set("")
+        self.forgot = True
+        self.result = None
         self.destroy()
 
     def _cancel(self) -> None:

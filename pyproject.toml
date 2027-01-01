@@ -18,6 +18,7 @@ oauth = [
     "google-auth-httplib2>=0.1.1",
 ]
 dev = ["pytest>=7.4"]
+keyring = ["keyring>=24.0"]
 
 [project.scripts]
 email-cleanup-tool = "email_cleanup_tool.__main__:main"

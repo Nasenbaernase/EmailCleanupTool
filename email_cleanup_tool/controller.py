@@ -97,6 +97,8 @@ class SpamCleanerController:
     def __init__(self, cache_path: Optional[Path | str] = None) -> None:
         self.cache = HeaderCache(cache_path or default_cache_path())
         self.backend: Optional[SpamBackend] = None
+        self.offline_account_key: str = ""
+        self.offline_account_label: str = ""
         self.folder: FolderId = FolderId.INBOX
         self.page_size: int = DEFAULT_PAGE_SIZE
         self.query: str = ""
@@ -118,9 +120,9 @@ class SpamCleanerController:
 
     @property
     def account_key(self) -> str:
-        if self.backend is None:
-            return ""
-        return self.backend.account_key()
+        if self.backend is not None:
+            return self.backend.account_key()
+        return self.offline_account_key or ""
 
     def connect(self, backend: SpamBackend) -> None:
         if self.backend is not None:
@@ -882,8 +884,15 @@ class SpamCleanerController:
         folder: Optional[FolderId] = None,
     ) -> str:
         folder_id = folder or self.folder
-        backend_name = self.backend.name if self.backend else "Not connected"
-        account = self.backend.account_label() if self.backend else ""
+        if self.backend is not None:
+            backend_name = self.backend.name
+            account = self.backend.account_label()
+        elif self.offline_account_key:
+            backend_name = "Not connected"
+            account = self.offline_account_label or self.offline_account_key
+        else:
+            backend_name = "Not connected"
+            account = ""
         state = (
             self.cache.get_sync_state(self.account_key, folder_id.value)
             if self.account_key

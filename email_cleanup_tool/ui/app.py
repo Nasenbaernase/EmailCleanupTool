@@ -17,6 +17,16 @@ from ..backends.imap import ImapBackend
 from ..controller import SpamCleanerController
 from ..headers import format_display_date, format_message_size, format_size_mb
 from ..headers import is_untrustworthy_address
+from ..oauth import saved_token_can_reconnect
+from ..paths import default_imap_token_path
+from ..settings import (
+    forget_imap_password,
+    forget_last_account,
+    load_imap_password,
+    load_last_account,
+    save_last_account,
+    store_imap_password,
+)
 from ..models import (
     DEFAULT_PAGE_SIZE,
     MESSAGE_LIST_LIMIT,
@@ -157,6 +167,7 @@ class SpamCleanerApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._set_busy(False)
         self._hide_progress_bar()
+        self._restore_last_account()
         self._update_status()
 
     # ------------------------------------------------------------------ UI
@@ -165,6 +176,7 @@ class SpamCleanerApp:
         bar.pack(side="top", fill="x")
 
         self.btn_connect = ttk.Button(bar, text="Connect / Account", command=self.open_connect_dialog)
+        self.btn_reconnect = ttk.Button(bar, text="Reconnect", command=self.reconnect_last_account)
         self.btn_refresh = ttk.Button(bar, text="Refresh", command=self.refresh_new_mail)
         self.btn_load_more = ttk.Button(bar, text="Load More", command=self.load_more)
         self.btn_preload = ttk.Button(bar, text="Pre-load Index", command=self.preload_index)
@@ -173,6 +185,7 @@ class SpamCleanerApp:
 
         for widget in (
             self.btn_connect,
+            self.btn_reconnect,
             self.btn_refresh,
             self.btn_load_more,
             self.btn_preload,
@@ -403,6 +416,7 @@ class SpamCleanerApp:
         state = "disabled" if busy else "normal"
         for button in (
             self.btn_connect,
+            getattr(self, "btn_reconnect", None),
             self.btn_refresh,
             self.btn_load_more,
             self.btn_preload,
@@ -920,23 +934,128 @@ class SpamCleanerApp:
             self.progress_var.set("Stopping…")
 
     # ----------------------------------------------------------- connection
+    def _settings_cache_path(self):
+        return self.controller.cache.path
+
+    def _restore_last_account(self) -> None:
+        saved = load_last_account(self._settings_cache_path())
+        if not saved:
+            return
+        folder_label = str(saved.get("folder") or "Inbox")
+        if folder_label.upper() == "SPAM" or folder_label == "Spam":
+            self.folder_var.set("Spam")
+            self.controller.folder = FolderId.SPAM
+        else:
+            self.folder_var.set("Inbox")
+            self.controller.folder = FolderId.INBOX
+        account_key = str(saved.get("account_key") or "")
+        if not account_key:
+            mode = str(saved.get("mode") or "")
+            if mode.startswith("Demo"):
+                account_key = "demo"
+            elif mode.startswith("IMAP"):
+                host = str(saved.get("host") or "").lower()
+                user = str(saved.get("username") or "").lower()
+                if host and user:
+                    account_key = f"imap:{host}:{user}"
+        self.controller.offline_account_key = account_key
+        self.controller.offline_account_label = str(
+            saved.get("account_label") or saved.get("username") or account_key
+        )
+        if account_key:
+            self._start_background_view_refresh(interactive=True)
+        self.root.after(120, self._maybe_auto_connect)
+
+    def _maybe_auto_connect(self) -> None:
+        if self._busy or self.controller.backend:
+            return
+        saved = load_last_account(self._settings_cache_path())
+        if not saved:
+            return
+        mode = str(saved.get("mode") or "")
+        if mode.startswith("Demo"):
+            self.reconnect_last_account()
+            return
+        if mode.startswith("Gmail"):
+            credentials = str(saved.get("credentials") or "")
+            token = str(default_imap_token_path(credentials or None))
+            try:
+                ready = bool(credentials) and saved_token_can_reconnect(credentials, token)
+            except Exception:
+                ready = False
+            if ready:
+                self.reconnect_last_account()
+
+    def reconnect_last_account(self) -> None:
+        saved = load_last_account(self._settings_cache_path())
+        if not saved:
+            self.open_connect_dialog()
+            return
+        mode = str(saved.get("mode") or "")
+        folder = FolderId.SPAM if str(saved.get("folder") or "").upper() in {"SPAM", "SPAM"} or saved.get("folder") == "Spam" else FolderId.INBOX
+        if str(saved.get("folder") or "") == "Spam":
+            folder = FolderId.SPAM
+        payload = {
+            "mode": mode or "Demo Mode",
+            "folder": folder,
+            "username": saved.get("username") or "",
+            "email": saved.get("username") or "",
+            "host": saved.get("host") or "",
+            "port": int(saved.get("port") or 993),
+            "security": saved.get("security") or "ssl",
+            "spam_folder": saved.get("spam_folder") or "",
+            "trash_folder": saved.get("trash_folder") or "",
+            "credentials": saved.get("credentials") or "",
+            "preset": saved.get("preset") or "",
+            "password": "",
+        }
+        if mode.startswith("IMAP"):
+            account_key = str(saved.get("account_key") or "")
+            password = load_imap_password(account_key) if account_key else ""
+            if not password:
+                self.open_connect_dialog()
+                return
+            payload["password"] = password
+        self._connect_with_payload(payload)
+
     def open_connect_dialog(self) -> None:
-        dialog = ConnectionDialog(self.root, initial_folder=self._current_folder())
+        saved = load_last_account(self._settings_cache_path())
+        dialog = ConnectionDialog(
+            self.root, initial_folder=self._current_folder(), initial=saved
+        )
         self.root.wait_window(dialog)
+        if getattr(dialog, "forgot", False):
+            saved_now = load_last_account(self._settings_cache_path()) or saved or {}
+            forget_imap_password(str(saved_now.get("account_key") or ""))
+            forget_last_account(self._settings_cache_path())
+            self.controller.offline_account_key = ""
+            self.controller.offline_account_label = ""
+            if not self.controller.backend:
+                self._clear_panes()
+            messagebox.showinfo(
+                "Saved account forgotten",
+                "The last account details were removed from this computer. "
+                "Connect again when you want to save a new default.",
+                parent=self.root,
+            )
+            return
         if not dialog.result:
             return
-        payload = dialog.result
+        self._connect_with_payload(dialog.result)
+
+    def _connect_with_payload(self, payload: dict) -> None:
         self.folder_var.set(payload["folder"].label)
         self.controller.folder = payload["folder"]
 
         def work() -> None:
             mode = payload["mode"]
+            password = payload.get("password") or ""
             if mode.startswith("Demo"):
                 backend = DemoBackend()
             elif mode.startswith("IMAP"):
                 backend = ImapBackend(
                     username=payload["username"],
-                    password=payload["password"],
+                    password=password,
                     host=payload["host"],
                     port=payload["port"],
                     security=payload["security"],
@@ -954,6 +1073,32 @@ class SpamCleanerApp:
                     )
                 backend = GmailImapOAuthBackend(credentials_path=payload["credentials"])
             self.controller.connect(backend)
+            self.controller.offline_account_key = backend.account_key()
+            self.controller.offline_account_label = backend.account_label()
+            save_last_account(
+                {
+                    "mode": mode,
+                    "folder": payload["folder"].label,
+                    "host": payload.get("host") or "",
+                    "port": payload.get("port") or 993,
+                    "security": payload.get("security") or "ssl",
+                    "username": (
+                        payload.get("username")
+                        or payload.get("email")
+                        or getattr(backend, "username", "")
+                        or backend.account_label()
+                    ),
+                    "credentials": payload.get("credentials") or "",
+                    "spam_folder": payload.get("spam_folder") or "",
+                    "trash_folder": payload.get("trash_folder") or "",
+                    "preset": payload.get("preset") or "",
+                    "account_key": backend.account_key(),
+                    "account_label": backend.account_label(),
+                },
+                cache_path=self._settings_cache_path(),
+            )
+            if mode.startswith("IMAP") and password:
+                store_imap_password(backend.account_key(), password)
             # Instant cached view is marshaled after connect; then fetch a first page
             # only when this folder has no indexed headers yet.
             if self.controller.indexed_count() == 0:
