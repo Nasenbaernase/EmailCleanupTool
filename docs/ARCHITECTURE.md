@@ -20,6 +20,7 @@ The diagram shows the current design: Demo, generic IMAP, and Gmail IMAP with Go
 | `email_cleanup_tool/grouping.py` | Sender aggregation, filter, sort |
 | `email_cleanup_tool/queries.py` | IMAP `FROM` search / batch chunking |
 | `email_cleanup_tool/oauth.py` | Desktop OAuth, token refresh, XOAUTH2 helpers |
+| `email_cleanup_tool/settings.py` | Last-account file next to the cache; optional keyring |
 | `email_cleanup_tool/backends/base.py` | `SpamBackend` abstract interface |
 | `email_cleanup_tool/backends/demo.py` | Offline mock mailbox |
 | `email_cleanup_tool/backends/imap.py` | Generic IMAP backend for any host |
@@ -55,7 +56,9 @@ The default folder is **Inbox**. Spam remains selectable in the toolbar dropdown
 3. **Dropped connections** reconnect and retry the current command. Gmail IMAP OAuth sessions last about as long as the access token (usually an hour); the backend refreshes the token and signs in again.
 4. **Load More** resumes from the saved cursor. **Stop / Cancel** sets a threading event. Headers are written to SQLite as each chunk arrives, and resume skips UIDs already cached without skipping unfetched messages or marking the folder complete early.
 5. **Bodies** stay on the server until a message is selected in the reading pane.
-6. **Sender wipe across the whole folder** uses IMAP `UID SEARCH FROM` only as a candidate list. Each candidate's From header is fetched and kept only when the parsed address exactly matches the selected sender. Deletes use `UID MOVE` or `UID EXPUNGE`, never a folder-wide `EXPUNGE`. **Move to Trash** is the default. If no Trash folder is found, the delete stops and asks for a Trash folder name.
+6. **Sender wipe across the whole folder** uses IMAP `UID SEARCH FROM` only as a candidate list. Each candidate's From header is fetched and kept only when the parsed address exactly matches the selected sender. Those headers, including `RFC822.SIZE`, are saved into the cache so Delete ALL can show the real MB total. Deletes use `UID MOVE` or `UID EXPUNGE`, never a folder-wide `EXPUNGE`. **Move to Trash** is the default. If no Trash folder is found, the delete stops and asks for a Trash folder name. Messages checked as Keep are removed from the delete list and are never deleted.
+7. **Find sender on server** searches IMAP `FROM` (Gmail may use `X-GM-RAW from:`) and caches only the matching headers. The folder resume cursor and complete flag stay unchanged so later paging cannot skip a gap.
+8. **Last account** is stored next to the cache in `last_account.json` (mode 0600 where supported). Passwords are not written there. On startup the GUI paints that account's cached mail, then reconnects Demo automatically and Gmail when a saved token can be reused.
 
 Sender totals and the status bar show **megabytes**. Individual messages show KB or MB. SQLite keeps exact `size_bytes` so sorting and sums stay accurate.
 

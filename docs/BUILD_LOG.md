@@ -759,3 +759,41 @@ xvfb-run -a python3 /tmp/progress-bar-check/check_demo_progress.py
 ```
 
 Result: **189 passed**, 2 skipped (optional Google packages not installed). The xvfb Demo Mode check showed the bar appear, move from a few percent to 100% during Pre-load Index, move during delete, stay visible after Stop until the job ended, then hide.
+
+## Sender search, keep checkboxes, delete size, last account (2027-01-01)
+
+The owner asked for four wishlist items in one pull request. Each item is its own commit so it can be reviewed separately. The progress bar from the previous change still runs during loads, sender search, and deletes.
+
+### What changed
+
+1. **Find a sender before the folder is fully scanned.** Quick Filter only looks at headers already saved on this computer. A new **Find sender on server** box asks the mail server for that address or name (`SEARCH FROM`, and Gmail `X-GM-RAW from:` when the server supports it). Matching headers are downloaded in chunks and saved like a normal load. The folder’s place in the scan is not moved, so Load More cannot skip mail. Stop / Cancel still works.
+
+2. **Keyword filter and Keep checkboxes.** In a sender’s message list you can type a keyword (subject is enough). Each row has a **Keep** box. **Select all** and **Deselect all** apply to the rows that currently match the keyword. Delete, including Delete ALL from sender, removes the other messages and never deletes a kept one. The confirmation shows how many messages are kept and how many will be deleted.
+
+3. **Delete ALL size was too small.** The confirmation added up only messages already in the cache. Example: 779 cached emails = 31.84 MB, while ALL found 1972 messages and still showed 31.84 MB. The app now reads sizes for the missing messages (the same header download used to verify the sender) and saves those headers. If a size cannot be read, the dialog says so instead of showing a wrong total.
+
+4. **Last account on reopen.** The app remembers the last connection type, host, port, username, folder, and credentials-file path next to the cache. Cached mail for that account appears immediately. Demo reconnects by itself. Gmail reconnects when the saved Google token is still usable. The IMAP password is not stored in that settings file. An optional `keyring` package can remember it in the operating system; otherwise the app asks. **Forget saved account** clears the saved details.
+
+### Files
+
+- `email_cleanup_tool/ui/app.py` — Search server, keyword, Keep boxes, last-account restore, Reconnect
+- `email_cleanup_tool/ui/dialogs.py` — keep/delete counts, Forget saved account, pre-filled Connect
+- `email_cleanup_tool/controller.py` — server sender search, keep-id delete guard, real size totals, offline cache view
+- `email_cleanup_tool/cache.py` — keyword filter on the message list
+- `email_cleanup_tool/backends/imap.py`, `demo.py`, `base.py` — server From search and header save during sender verify
+- `email_cleanup_tool/queries.py` — Gmail `X-GM-RAW from:` helper
+- `email_cleanup_tool/settings.py` — last-account file and optional keyring
+- `email_cleanup_tool/oauth.py` — silent Gmail token check
+- `tests/test_server_sender_search.py`, `tests/test_keep_and_keyword.py`, `tests/test_delete_all_sizes.py`, `tests/test_last_account.py`
+- `README.md`, `docs/ARCHITECTURE.md`
+
+### Commands and results
+
+```bash
+sudo apt-get update
+sudo apt-get install -y python3-tk python3-pytest
+python3 -m pytest --override-ini addopts= -q
+xvfb-run -a python3 /tmp/wishlist-check/check_demo_wishlist.py
+```
+
+Result: **210 passed**, 2 skipped (optional Google packages not installed). The xvfb Demo Mode check loaded 5 lottery headers with Search server before a full scan, showed that sender in the list, filtered the message list with the keyword `unclaimed` from 5 rows to 1, toggled Keep with Select all / Deselect all, and confirmed the last-account file had no password. The progress bar widget was still present.
