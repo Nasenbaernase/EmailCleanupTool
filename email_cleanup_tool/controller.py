@@ -603,6 +603,76 @@ class SpamCleanerController:
                 break
         return total_loaded
 
+    def search_sender_on_server(
+        self,
+        query: str,
+        progress: Optional[ProgressFn] = None,
+        cancelled: Optional[CancelFn] = None,
+        on_saved: Optional[Callable[[], None]] = None,
+        folder: Optional[FolderId] = None,
+        backend: Optional[SpamBackend] = None,
+    ) -> int:
+        """Load headers for one sender from the server without paging the folder.
+
+        Matching messages are upserted into the cache. The folder's resume
+        cursor, oldest/newest UID, and complete flag are left unchanged so a
+        later Load More cannot skip a gap.
+        """
+        text = (query or "").strip()
+        if not text:
+            raise RuntimeError("Type a sender address or name to search the mail server.")
+        active, account_key, chosen = self._operation_context(folder, backend)
+        self._sync_uidvalidity(active, chosen, account_key)
+        before = self.cache.get_sync_state(account_key, chosen.value)
+        searcher = getattr(active, "search_from_query", None)
+        if not callable(searcher):
+            raise RuntimeError("This connection cannot search the mail server by sender.")
+        known = self.cache.known_ids(account_key, chosen.value)
+        saved_ids: set[str] = set()
+
+        def _persist(messages) -> None:
+            fresh = [item for item in messages if item.msg_id not in saved_ids]
+            if not fresh:
+                return
+            self.cache.upsert_messages(account_key, chosen.value, fresh)
+            saved_ids.update(item.msg_id for item in fresh)
+            if on_saved:
+                on_saved()
+
+        messages = searcher(
+            chosen,
+            text,
+            progress=progress,
+            cancelled=cancelled,
+            on_messages=_persist,
+            skip_ids=known,
+        )
+        leftover = [item for item in messages if item.msg_id not in saved_ids]
+        if leftover:
+            self.cache.upsert_messages(account_key, chosen.value, leftover)
+            saved_ids.update(item.msg_id for item in leftover)
+            if on_saved:
+                on_saved()
+        after = self.cache.get_sync_state(account_key, chosen.value)
+        # Search must never rewrite the paging cursor. If a future change did,
+        # restore the snapshot so Load More still walks the folder without gaps.
+        if (
+            after.cursor.oldest_uid != before.cursor.oldest_uid
+            or after.cursor.newest_uid != before.cursor.newest_uid
+            or after.cursor.offset != before.cursor.offset
+            or after.cursor.token != before.cursor.token
+            or bool(after.complete) != bool(before.complete)
+            or bool(after.cursor.complete) != bool(before.cursor.complete)
+        ):
+            self.cache.save_sync_state(
+                account_key,
+                chosen.value,
+                before.cursor,
+                estimated_total=before.estimated_total,
+                complete=before.complete,
+            )
+        return len(messages)
+
     def get_message_body(
         self,
         msg_id: str,

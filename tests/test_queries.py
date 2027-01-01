@@ -2,7 +2,14 @@
 
 import pytest
 
-from email_cleanup_tool.queries import IMAP_DELETE_BATCH, IMAP_FETCH_CHUNK, chunk_ids, imap_from_search, imap_quote
+from email_cleanup_tool.queries import (
+    IMAP_DELETE_BATCH,
+    IMAP_FETCH_CHUNK,
+    chunk_ids,
+    imap_from_search,
+    imap_quote,
+    imap_xgm_raw_from_search,
+)
 
 
 def test_imap_from_search_and_chunking():
@@ -23,3 +30,5 @@ def test_imap_quote_rejects_control_characters():
     with pytest.raises(ValueError):
         imap_quote("alice@example.com\n")
     assert imap_quote('a"b') == '"a\\"b"'
+    assert imap_xgm_raw_from_search("Deals Blast") == 'X-GM-RAW "from:Deals Blast"'
+    assert imap_xgm_raw_from_search('bad"name') == 'X-GM-RAW "from:bad\\"name"'

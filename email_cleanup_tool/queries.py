@@ -42,6 +42,17 @@ def imap_from_search(sender_email: str) -> str:
     return f"FROM {imap_quote((sender_email or '').strip())}"
 
 
+def imap_xgm_raw_from_search(query: str) -> str:
+    """Gmail ``UID SEARCH X-GM-RAW`` criteria for a ``from:`` query.
+
+    Gmail's search can match a display name or address more loosely than
+    IMAP ``FROM``. Callers still fetch headers and keep only matching From
+    lines. Control characters are rejected by ``imap_quote``.
+    """
+    text = (query or "").strip()
+    return f"X-GM-RAW {imap_quote('from:' + text)}"
+
+
 def chunk_ids(msg_ids: Sequence[str] | Iterable[str], size: int) -> Iterator[list[str]]:
     """Yield stable, de-duplicated ID batches of at most ``size`` items."""
     unique = list(dict.fromkeys(str(item) for item in msg_ids))

@@ -137,6 +137,7 @@ class SpamCleanerApp:
         self.folder_var = tk.StringVar(value="Inbox")
         self.page_size_var = tk.StringVar(value=str(DEFAULT_PAGE_SIZE))
         self.search_var = tk.StringVar()
+        self.server_search_var = tk.StringVar()
         self.sort_var = tk.StringVar(value="Highest email count")
         self.delete_mode_var = tk.StringVar(value=DeleteMode.TRASH.label)
         self.status_var = tk.StringVar(value="Not connected")
@@ -232,6 +233,14 @@ class SpamCleanerApp:
             text="Counts and sizes reflect headers indexed so far. Use Pre-load Index for a full mailbox.",
             style="Muted.TLabel",
         ).pack(side="left")
+        ttk.Label(filter_bar, text="Find sender on server:").pack(side="left", padx=(16, 4))
+        self.server_search_entry = ttk.Entry(filter_bar, textvariable=self.server_search_var, width=28)
+        self.server_search_entry.pack(side="left")
+        self.server_search_entry.bind("<Return>", lambda _e: self.search_sender_on_server())
+        self.btn_server_search = ttk.Button(
+            filter_bar, text="Search server", command=self.search_sender_on_server
+        )
+        self.btn_server_search.pack(side="left", padx=(4, 0))
 
     def _build_panes(self) -> None:
         outer = ttk.PanedWindow(self.root, orient="horizontal")
@@ -379,8 +388,10 @@ class SpamCleanerApp:
             self.btn_load_more,
             self.btn_preload,
             self.btn_delete,
+            getattr(self, "btn_server_search", None),
         ):
-            button.configure(state=state)
+            if button is not None:
+                button.configure(state=state)
         self.btn_stop.configure(state="normal" if busy else "disabled")
         if hasattr(self, "folder_combo"):
             self.folder_combo.configure(state="disabled" if busy else "readonly")
@@ -1050,6 +1061,42 @@ class SpamCleanerApp:
 
         self._progress_mode = "preload"
         self._run_background(work, "Pre-load finished")
+
+    def search_sender_on_server(self) -> None:
+        """Search the mail server for a sender that may not be cached yet."""
+        if not self.controller.backend:
+            messagebox.showinfo("Not connected", "Connect to a mailbox first.", parent=self.root)
+            return
+        query = (self.server_search_var.get() or "").strip()
+        if not query:
+            messagebox.showinfo(
+                "Find sender",
+                "Type a sender address or name, then click Search server.",
+                parent=self.root,
+            )
+            return
+        folder = self.controller.folder
+        backend = self.controller.backend
+
+        def work() -> None:
+            found = self.controller.search_sender_on_server(
+                query,
+                progress=self._progress,
+                cancelled=self._cancel.is_set,
+                on_saved=self._request_refresh,
+                folder=folder,
+                backend=backend,
+            )
+            if self._cancel.is_set():
+                self._ui_queue.put(("info", f"Search stopped. Loaded {found} matching header(s) so far."))
+            elif found == 0:
+                self._ui_queue.put(("info", f"No messages from “{query}” were found in {folder.label}."))
+            else:
+                # Show the matching senders in the local Quick Filter after the cache write.
+                self.root.after(0, lambda: self.search_var.set(query))
+
+        self._progress_mode = "load"
+        self._run_background(work, "Sender search finished")
 
     # --------------------------------------------------------------- views
     def refresh_views(self) -> None:

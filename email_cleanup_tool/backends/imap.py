@@ -35,6 +35,7 @@ from ..queries import (
     IMAP_UID_SEARCH_SPAN_MAX,
     chunk_ids,
     imap_from_search,
+    imap_xgm_raw_from_search,
 )
 from .base import BackendError, CancelCallback, ProgressCallback, SpamBackend
 
@@ -787,6 +788,9 @@ class ImapBackend(SpamBackend):
         address = (sender_email or "").strip()
         if address.isascii():
             return self._uid_search(imap_from_search(address))
+        return self._uid_search_from_literal(address)
+
+    def _uid_search_from_literal(self, address: str) -> list[int]:
 
         def _do_search():
             client = self._client()
@@ -1235,6 +1239,78 @@ class ImapBackend(SpamBackend):
             return ""
         text = extract_plain_text(raw)
         return text or snippet_from_text(raw.decode("utf-8", errors="replace"))
+
+    def _from_matches_query(self, message: SpamMessage, query: str) -> bool:
+        needle = (query or "").strip().casefold()
+        if not needle:
+            return False
+        haystack = " ".join(
+            [
+                message.sender_email or "",
+                message.display_name or "",
+                message.from_raw or "",
+            ]
+        ).casefold()
+        return needle in haystack
+
+    def _search_from_candidates(self, query: str) -> list[int]:
+        """Candidate UIDs for a sender address or display name."""
+        text = (query or "").strip()
+        if not text:
+            return []
+        if self.is_gmail_account() and self._has_capability("X-GM-EXT-1"):
+            try:
+                return self._uid_search(imap_xgm_raw_from_search(text))
+            except Exception as exc:
+                if self._is_disconnect_error(exc):
+                    raise
+                # Fall back to IMAP FROM when Gmail raw search is unavailable.
+        return self._uid_search_from(text)
+
+    @_with_connection_lock
+    def search_from_query(
+        self,
+        folder: FolderId,
+        query: str,
+        progress: Optional[ProgressCallback] = None,
+        cancelled: Optional[CancelCallback] = None,
+        on_messages: Optional[Callable[[Sequence[SpamMessage]], None]] = None,
+        skip_ids: Optional[set[str]] = None,
+    ) -> list[SpamMessage]:
+        mailbox = self.folder_name(folder)
+        self._select(mailbox)
+        started_validity = self._uidvalidity.get(mailbox, "")
+        text = (query or "").strip()
+        if not text:
+            return []
+        candidates = self._search_from_candidates(text)
+        cached = set(skip_ids or [])
+        matched: list[SpamMessage] = []
+        fetched_count = 0
+        total = len(candidates)
+        for start in range(0, len(candidates), FETCH_CHUNK):
+            if cancelled and cancelled():
+                break
+            chunk = list(candidates[start : start + FETCH_CHUNK])
+            loaded = self._fetch_headers(chunk)
+            fetched_count += len(chunk)
+            kept = [item for item in loaded if self._from_matches_query(item, text)]
+            matched.extend(kept)
+            fresh = [item for item in kept if item.msg_id not in cached]
+            if on_messages and fresh:
+                on_messages(fresh)
+            if progress:
+                progress(
+                    f"Loaded {fetched_count} / {total}...",
+                    fetched_count,
+                    total or fetched_count,
+                )
+        live_validity = self._uidvalidity_now(mailbox)
+        if started_validity and live_validity != started_validity:
+            raise BackendError(
+                "The folder's UIDVALIDITY changed during sender search. Refresh and try again."
+            )
+        return matched
 
     @_with_connection_lock
     def search_sender_ids(
