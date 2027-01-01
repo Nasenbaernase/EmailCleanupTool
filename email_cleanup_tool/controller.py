@@ -103,6 +103,7 @@ class SpamCleanerController:
         self.sort_key: SortKey = SortKey.COUNT_DESC
         self.message_sort_column: str = "date"
         self.message_sort_desc: bool = True
+        self.message_keyword: str = ""
         self._sender_groups_cache: Optional[tuple[tuple[str, str, int], list[SenderGroup]]] = None
         self._sender_groups_lock = threading.Lock()
 
@@ -183,11 +184,13 @@ class SpamCleanerController:
         folder: Optional[FolderId] = None,
         order_column: Optional[str] = None,
         descending: Optional[bool] = None,
+        keyword: Optional[str] = None,
     ) -> list[SpamMessage]:
         if not self.account_key:
             return []
         folder_id = folder or self.folder
         query_text = (self.query if query is None else query) or ""
+        keyword_text = (self.message_keyword if keyword is None else keyword) or ""
         # SQLite applies the Quick Filter, sort, and 2,000-row window so a
         # 500,000-message folder is never materialized in Python just to
         # paint the message pane.
@@ -199,6 +202,7 @@ class SpamCleanerController:
             order_column=self.message_sort_column if order_column is None else order_column,
             descending=self.message_sort_desc if descending is None else descending,
             query=query_text.strip(),
+            keyword=keyword_text.strip(),
         )
 
     def indexed_count(self) -> int:
@@ -430,15 +434,18 @@ class SpamCleanerController:
         self,
         sender_emails: Optional[Sequence[str]] = None,
         query: Optional[str] = None,
+        keyword: Optional[str] = None,
     ) -> int:
         if not self.account_key:
             return 0
         query_text = (self.query if query is None else query) or ""
+        keyword_text = (self.message_keyword if keyword is None else keyword) or ""
         return self.cache.count_matching_messages(
             self.account_key,
             self.folder.value,
             sender_emails=sender_emails or None,
             query=query_text.strip(),
+            keyword=keyword_text.strip(),
         )
 
     def load_page(
@@ -744,6 +751,7 @@ class SpamCleanerController:
         progress: Optional[ProgressFn] = None,
         cancelled: Optional[CancelFn] = None,
         resolved: Optional[ResolvedDelete] = None,
+        keep_ids: Optional[Sequence[str]] = None,
     ) -> DeleteResult:
         if isinstance(msg_ids, ResolvedDelete):
             resolved = msg_ids
@@ -759,6 +767,11 @@ class SpamCleanerController:
             raise RuntimeError(
                 "The delete list belongs to a different folder or account, so nothing was deleted."
             )
+        kept = {str(item) for item in (keep_ids or []) if item}
+        if kept:
+            msg_ids = [msg_id for msg_id in msg_ids if str(msg_id) not in kept]
+            if resolved is not None:
+                resolved.ids = list(msg_ids)
         self._require_matching_uidvalidity(backend, folder, account_key)
         freed = self.cache.total_size_bytes(account_key, folder.value, msg_ids=list(msg_ids))
         stored = (

@@ -267,6 +267,8 @@ class DeleteConfirmDialog(tk.Toplevel):
         loaded_bytes: int,
         folder_label: str,
         mode: DeleteMode,
+        keep_count: int = 0,
+        keep_bytes: int = 0,
     ) -> None:
         super().__init__(master)
         self.title("Confirm deletion")
@@ -292,6 +294,21 @@ class DeleteConfirmDialog(tk.Toplevel):
             justify="left",
         ).pack(anchor="w", pady=(0, 8))
 
+        keep_line = ""
+        if keep_count:
+            keep_line = (
+                f"\nKeeping {keep_count} checked message(s) "
+                f"({format_size_mb(keep_bytes)}). Those messages will not be deleted."
+            )
+        ttk.Label(
+            body,
+            text=(
+                f"Will delete {loaded_count} indexed message(s) totaling {format_size_mb(loaded_bytes)}."
+                f"{keep_line}"
+            ),
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+
         ttk.Radiobutton(
             body,
             text=(
@@ -305,7 +322,7 @@ class DeleteConfirmDialog(tk.Toplevel):
             body,
             text=(
                 "Find and delete ALL emails from the selected sender(s) in the current folder "
-                "(server-side search; exact count is confirmed next)"
+                "(server-side search; exact count is confirmed next; kept messages stay)"
             ),
             variable=self.scope,
             value=DeleteScope.ALL_IN_FOLDER.value,
@@ -341,17 +358,33 @@ def confirm_exact_delete(
     size_bytes: int,
     mode: DeleteMode,
     folder_label: str,
+    keep_count: int = 0,
+    size_unknown: int = 0,
 ) -> bool:
     action = "moved to Trash" if mode is DeleteMode.TRASH else "PERMANENTLY DELETED"
     sender_lines = "\n".join(f"  • {item}" for item in senders)
     warning = ""
     if mode is DeleteMode.PERMANENT:
         warning = "\n\nThis cannot be undone."
+    keep_line = ""
+    if keep_count:
+        keep_line = f"Keeping {keep_count} checked message(s). Those will not be deleted.\n\n"
+    if size_unknown:
+        size_text = (
+            f"Delete {count} email(s) from {folder_label}?\n"
+            f"The total size could not be fully determined "
+            f"({size_unknown} message(s) had no size)."
+        )
+    else:
+        size_text = (
+            f"Delete {count} email(s) totaling {format_size_mb(size_bytes)} "
+            f"from {folder_label}?"
+        )
     return messagebox.askyesno(
         "Delete messages?",
         (
-            f"Delete {count} email(s) totaling {format_size_mb(size_bytes)} "
-            f"from {folder_label}?\n\n"
+            f"{size_text}\n\n"
+            f"{keep_line}"
             f"Senders:\n{sender_lines}\n\n"
             f"These messages will be {action}.{warning}"
         ),
