@@ -97,12 +97,15 @@ class SpamCleanerController:
     def __init__(self, cache_path: Optional[Path | str] = None) -> None:
         self.cache = HeaderCache(cache_path or default_cache_path())
         self.backend: Optional[SpamBackend] = None
+        self.offline_account_key: str = ""
+        self.offline_account_label: str = ""
         self.folder: FolderId = FolderId.INBOX
         self.page_size: int = DEFAULT_PAGE_SIZE
         self.query: str = ""
         self.sort_key: SortKey = SortKey.COUNT_DESC
         self.message_sort_column: str = "date"
         self.message_sort_desc: bool = True
+        self.message_keyword: str = ""
         self._sender_groups_cache: Optional[tuple[tuple[str, str, int], list[SenderGroup]]] = None
         self._sender_groups_lock = threading.Lock()
 
@@ -117,9 +120,9 @@ class SpamCleanerController:
 
     @property
     def account_key(self) -> str:
-        if self.backend is None:
-            return ""
-        return self.backend.account_key()
+        if self.backend is not None:
+            return self.backend.account_key()
+        return self.offline_account_key or ""
 
     def connect(self, backend: SpamBackend) -> None:
         if self.backend is not None:
@@ -183,11 +186,13 @@ class SpamCleanerController:
         folder: Optional[FolderId] = None,
         order_column: Optional[str] = None,
         descending: Optional[bool] = None,
+        keyword: Optional[str] = None,
     ) -> list[SpamMessage]:
         if not self.account_key:
             return []
         folder_id = folder or self.folder
         query_text = (self.query if query is None else query) or ""
+        keyword_text = (self.message_keyword if keyword is None else keyword) or ""
         # SQLite applies the Quick Filter, sort, and 2,000-row window so a
         # 500,000-message folder is never materialized in Python just to
         # paint the message pane.
@@ -199,6 +204,7 @@ class SpamCleanerController:
             order_column=self.message_sort_column if order_column is None else order_column,
             descending=self.message_sort_desc if descending is None else descending,
             query=query_text.strip(),
+            keyword=keyword_text.strip(),
         )
 
     def indexed_count(self) -> int:
@@ -430,15 +436,18 @@ class SpamCleanerController:
         self,
         sender_emails: Optional[Sequence[str]] = None,
         query: Optional[str] = None,
+        keyword: Optional[str] = None,
     ) -> int:
         if not self.account_key:
             return 0
         query_text = (self.query if query is None else query) or ""
+        keyword_text = (self.message_keyword if keyword is None else keyword) or ""
         return self.cache.count_matching_messages(
             self.account_key,
             self.folder.value,
             sender_emails=sender_emails or None,
             query=query_text.strip(),
+            keyword=keyword_text.strip(),
         )
 
     def load_page(
@@ -603,6 +612,76 @@ class SpamCleanerController:
                 break
         return total_loaded
 
+    def search_sender_on_server(
+        self,
+        query: str,
+        progress: Optional[ProgressFn] = None,
+        cancelled: Optional[CancelFn] = None,
+        on_saved: Optional[Callable[[], None]] = None,
+        folder: Optional[FolderId] = None,
+        backend: Optional[SpamBackend] = None,
+    ) -> int:
+        """Load headers for one sender from the server without paging the folder.
+
+        Matching messages are upserted into the cache. The folder's resume
+        cursor, oldest/newest UID, and complete flag are left unchanged so a
+        later Load More cannot skip a gap.
+        """
+        text = (query or "").strip()
+        if not text:
+            raise RuntimeError("Type a sender address or name to search the mail server.")
+        active, account_key, chosen = self._operation_context(folder, backend)
+        self._sync_uidvalidity(active, chosen, account_key)
+        before = self.cache.get_sync_state(account_key, chosen.value)
+        searcher = getattr(active, "search_from_query", None)
+        if not callable(searcher):
+            raise RuntimeError("This connection cannot search the mail server by sender.")
+        known = self.cache.known_ids(account_key, chosen.value)
+        saved_ids: set[str] = set()
+
+        def _persist(messages) -> None:
+            fresh = [item for item in messages if item.msg_id not in saved_ids]
+            if not fresh:
+                return
+            self.cache.upsert_messages(account_key, chosen.value, fresh)
+            saved_ids.update(item.msg_id for item in fresh)
+            if on_saved:
+                on_saved()
+
+        messages = searcher(
+            chosen,
+            text,
+            progress=progress,
+            cancelled=cancelled,
+            on_messages=_persist,
+            skip_ids=known,
+        )
+        leftover = [item for item in messages if item.msg_id not in saved_ids]
+        if leftover:
+            self.cache.upsert_messages(account_key, chosen.value, leftover)
+            saved_ids.update(item.msg_id for item in leftover)
+            if on_saved:
+                on_saved()
+        after = self.cache.get_sync_state(account_key, chosen.value)
+        # Search must never rewrite the paging cursor. If a future change did,
+        # restore the snapshot so Load More still walks the folder without gaps.
+        if (
+            after.cursor.oldest_uid != before.cursor.oldest_uid
+            or after.cursor.newest_uid != before.cursor.newest_uid
+            or after.cursor.offset != before.cursor.offset
+            or after.cursor.token != before.cursor.token
+            or bool(after.complete) != bool(before.complete)
+            or bool(after.cursor.complete) != bool(before.cursor.complete)
+        ):
+            self.cache.save_sync_state(
+                account_key,
+                chosen.value,
+                before.cursor,
+                estimated_total=before.estimated_total,
+                complete=before.complete,
+            )
+        return len(messages)
+
     def get_message_body(
         self,
         msg_id: str,
@@ -656,16 +735,87 @@ class SpamCleanerController:
         if callable(clearer):
             clearer()
         ids: list[str] = []
+        saved_ids: set[str] = set()
+
+        def _persist(messages) -> None:
+            fresh = [item for item in messages if item.msg_id not in saved_ids]
+            if not fresh:
+                return
+            self.cache.upsert_messages(account_key, chosen.value, fresh)
+            saved_ids.update(item.msg_id for item in fresh)
+
+        previous_sink = getattr(active, "_sender_header_sink", None)
         try:
+            active._sender_header_sink = _persist  # type: ignore[attr-defined]
             for email in sender_emails:
                 found = active.search_all_sender_ids(
                     chosen, email, cancelled=cancelled, progress=progress
                 )
                 ids.extend(found)
         finally:
+            active._sender_header_sink = previous_sink  # type: ignore[attr-defined]
             if callable(clearer):
                 clearer()
-        return ResolvedDelete(list(dict.fromkeys(ids)), chosen, account_key, uidvalidity, active)
+        unique = list(dict.fromkeys(ids))
+        self.ensure_headers_cached(
+            unique,
+            folder=chosen,
+            backend=active,
+            cancelled=cancelled,
+            progress=progress,
+        )
+        return ResolvedDelete(unique, chosen, account_key, uidvalidity, active)
+
+    def ensure_headers_cached(
+        self,
+        msg_ids: Sequence[str],
+        folder: Optional[FolderId] = None,
+        backend: Optional[SpamBackend] = None,
+        cancelled: Optional[CancelFn] = None,
+        progress: Optional[ProgressFn] = None,
+    ) -> tuple[int, int]:
+        """Fetch and cache headers for ids that are not stored yet.
+
+        Returns ``(known_bytes, unknown_count)``. The folder paging cursor is
+        not changed. A missing size is counted as unknown instead of treated
+        as zero.
+        """
+        if not msg_ids:
+            return 0, 0
+        active, account_key, chosen = self._operation_context(folder, backend)
+        wanted = [str(item) for item in dict.fromkeys(msg_ids)]
+        cached = self.cache.messages_by_ids(account_key, chosen.value, wanted)
+        missing = [msg_id for msg_id in wanted if msg_id not in cached]
+        fetcher = getattr(active, "fetch_headers_for_uids", None)
+        if missing and callable(fetcher):
+            fetched_count = 0
+            for start in range(0, len(missing), 400):
+                if cancelled and cancelled():
+                    break
+                chunk = missing[start : start + 400]
+                try:
+                    loaded = fetcher(chosen, chunk)
+                except Exception:
+                    loaded = []
+                if loaded:
+                    self.cache.upsert_messages(account_key, chosen.value, loaded)
+                fetched_count += len(chunk)
+                if progress:
+                    progress(
+                        f"Loaded {fetched_count} / {len(missing)}...",
+                        fetched_count,
+                        len(missing),
+                    )
+            cached = self.cache.messages_by_ids(account_key, chosen.value, wanted)
+        known_bytes = 0
+        unknown = 0
+        for msg_id in wanted:
+            item = cached.get(msg_id)
+            if item is None:
+                unknown += 1
+            else:
+                known_bytes += int(item.size_bytes or 0)
+        return known_bytes, unknown
 
     def delete_messages(
         self,
@@ -674,6 +824,7 @@ class SpamCleanerController:
         progress: Optional[ProgressFn] = None,
         cancelled: Optional[CancelFn] = None,
         resolved: Optional[ResolvedDelete] = None,
+        keep_ids: Optional[Sequence[str]] = None,
     ) -> DeleteResult:
         if isinstance(msg_ids, ResolvedDelete):
             resolved = msg_ids
@@ -689,8 +840,19 @@ class SpamCleanerController:
             raise RuntimeError(
                 "The delete list belongs to a different folder or account, so nothing was deleted."
             )
+        kept = {str(item) for item in (keep_ids or []) if item}
+        if kept:
+            msg_ids = [msg_id for msg_id in msg_ids if str(msg_id) not in kept]
+            if resolved is not None:
+                resolved.ids = list(msg_ids)
         self._require_matching_uidvalidity(backend, folder, account_key)
-        freed = self.cache.total_size_bytes(account_key, folder.value, msg_ids=list(msg_ids))
+        freed, _unknown_sizes = self.ensure_headers_cached(
+            list(msg_ids),
+            folder=folder,
+            backend=backend,
+            cancelled=cancelled,
+            progress=progress,
+        )
         stored = (
             resolved.uidvalidity
             if resolved and resolved.uidvalidity
@@ -722,8 +884,15 @@ class SpamCleanerController:
         folder: Optional[FolderId] = None,
     ) -> str:
         folder_id = folder or self.folder
-        backend_name = self.backend.name if self.backend else "Not connected"
-        account = self.backend.account_label() if self.backend else ""
+        if self.backend is not None:
+            backend_name = self.backend.name
+            account = self.backend.account_label()
+        elif self.offline_account_key:
+            backend_name = "Not connected"
+            account = self.offline_account_label or self.offline_account_key
+        else:
+            backend_name = "Not connected"
+            account = ""
         state = (
             self.cache.get_sync_state(self.account_key, folder_id.value)
             if self.account_key

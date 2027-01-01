@@ -17,6 +17,16 @@ from ..backends.imap import ImapBackend
 from ..controller import SpamCleanerController
 from ..headers import format_display_date, format_message_size, format_size_mb
 from ..headers import is_untrustworthy_address
+from ..oauth import saved_token_can_reconnect
+from ..paths import default_imap_token_path
+from ..settings import (
+    forget_imap_password,
+    forget_last_account,
+    load_imap_password,
+    load_last_account,
+    save_last_account,
+    store_imap_password,
+)
 from ..models import (
     DEFAULT_PAGE_SIZE,
     MESSAGE_LIST_LIMIT,
@@ -115,6 +125,7 @@ class SpamCleanerApp:
         self._cancel = threading.Event()
         self._busy = False
         self._selected_message_id: Optional[str] = None
+        self._kept_ids: set[str] = set()
         self._body_cache: dict[str, str] = {}
         self._last_view_refresh = 0.0
         self._last_refresh_duration = 0.0
@@ -137,6 +148,8 @@ class SpamCleanerApp:
         self.folder_var = tk.StringVar(value="Inbox")
         self.page_size_var = tk.StringVar(value=str(DEFAULT_PAGE_SIZE))
         self.search_var = tk.StringVar()
+        self.server_search_var = tk.StringVar()
+        self.message_keyword_var = tk.StringVar()
         self.sort_var = tk.StringVar(value="Highest email count")
         self.delete_mode_var = tk.StringVar(value=DeleteMode.TRASH.label)
         self.status_var = tk.StringVar(value="Not connected")
@@ -148,10 +161,13 @@ class SpamCleanerApp:
         self._build_panes()
         self._bind_shortcuts()
         self.search_var.trace_add("write", self._on_search_typed)
+        self.message_keyword_var.trace_add("write", self._on_message_keyword_typed)
+        self._message_keyword_after: Optional[str] = None
         self.root.after(80, self._poll_queue)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._set_busy(False)
         self._hide_progress_bar()
+        self._restore_last_account()
         self._update_status()
 
     # ------------------------------------------------------------------ UI
@@ -160,6 +176,7 @@ class SpamCleanerApp:
         bar.pack(side="top", fill="x")
 
         self.btn_connect = ttk.Button(bar, text="Connect / Account", command=self.open_connect_dialog)
+        self.btn_reconnect = ttk.Button(bar, text="Reconnect", command=self.reconnect_last_account)
         self.btn_refresh = ttk.Button(bar, text="Refresh", command=self.refresh_new_mail)
         self.btn_load_more = ttk.Button(bar, text="Load More", command=self.load_more)
         self.btn_preload = ttk.Button(bar, text="Pre-load Index", command=self.preload_index)
@@ -168,6 +185,7 @@ class SpamCleanerApp:
 
         for widget in (
             self.btn_connect,
+            self.btn_reconnect,
             self.btn_refresh,
             self.btn_load_more,
             self.btn_preload,
@@ -232,6 +250,14 @@ class SpamCleanerApp:
             text="Counts and sizes reflect headers indexed so far. Use Pre-load Index for a full mailbox.",
             style="Muted.TLabel",
         ).pack(side="left")
+        ttk.Label(filter_bar, text="Find sender on server:").pack(side="left", padx=(16, 4))
+        self.server_search_entry = ttk.Entry(filter_bar, textvariable=self.server_search_var, width=28)
+        self.server_search_entry.pack(side="left")
+        self.server_search_entry.bind("<Return>", lambda _e: self.search_sender_on_server())
+        self.btn_server_search = ttk.Button(
+            filter_bar, text="Search server", command=self.search_sender_on_server
+        )
+        self.btn_server_search.pack(side="left", padx=(4, 0))
 
     def _build_panes(self) -> None:
         outer = ttk.PanedWindow(self.root, orient="horizontal")
@@ -279,15 +305,29 @@ class SpamCleanerApp:
         right.add(bottom_right, weight=2)
 
         ttk.Label(top_right, text="Messages", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=4, pady=(2, 4))
+        msg_tools = ttk.Frame(top_right)
+        msg_tools.pack(fill="x", padx=4, pady=(0, 4))
+        ttk.Label(msg_tools, text="Keyword:").pack(side="left")
+        self.message_keyword_entry = ttk.Entry(msg_tools, textvariable=self.message_keyword_var, width=24)
+        self.message_keyword_entry.pack(side="left", padx=(4, 8))
+        self.btn_keep_all = ttk.Button(msg_tools, text="Select all", command=self.select_all_keep)
+        self.btn_keep_all.pack(side="left", padx=(0, 4))
+        self.btn_keep_none = ttk.Button(msg_tools, text="Deselect all", command=self.deselect_all_keep)
+        self.btn_keep_none.pack(side="left")
+        ttk.Label(
+            msg_tools,
+            text="Checked messages are kept and will not be deleted.",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(10, 0))
         msg_wrap = ttk.Frame(top_right)
         msg_wrap.pack(fill="both", expand=True)
-        msg_cols = ("subject", "from", "date", "size")
+        msg_cols = ("keep", "subject", "from", "date", "size")
         self.message_tree = ttk.Treeview(msg_wrap, columns=msg_cols, show="headings", selectmode="browse")
-        msg_headings = {"subject": "Subject", "from": "From", "date": "Date", "size": "Size"}
-        msg_widths = {"subject": 360, "from": 220, "date": 140, "size": 90}
+        msg_headings = {"keep": "Keep", "subject": "Subject", "from": "From", "date": "Date", "size": "Size"}
+        msg_widths = {"keep": 50, "subject": 360, "from": 220, "date": 140, "size": 90}
         for col in msg_cols:
             self.message_tree.heading(col, text=msg_headings[col], command=lambda c=col: self._sort_messages_by_column(c))
-            self.message_tree.column(col, width=msg_widths[col], stretch=col in {"subject", "from"})
+            self.message_tree.column(col, width=msg_widths[col], stretch=col in {"subject", "from"}, anchor="center" if col == "keep" else "w")
         msg_scroll = ttk.Scrollbar(msg_wrap, orient="vertical", command=self.message_tree.yview)
         self.message_tree.configure(yscrollcommand=msg_scroll.set)
         self.message_tree.pack(side="left", fill="both", expand=True)
@@ -295,6 +335,7 @@ class SpamCleanerApp:
         self.message_tree.tag_configure("odd", background=COLORS["pane"])
         self.message_tree.tag_configure("even", background=COLORS["stripe"])
         self.message_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_message_selected())
+        self.message_tree.bind("<Button-1>", self._on_message_click)
 
         header = ttk.Frame(bottom_right, padding=(8, 6))
         header.pack(fill="x")
@@ -375,12 +416,15 @@ class SpamCleanerApp:
         state = "disabled" if busy else "normal"
         for button in (
             self.btn_connect,
+            getattr(self, "btn_reconnect", None),
             self.btn_refresh,
             self.btn_load_more,
             self.btn_preload,
             self.btn_delete,
+            getattr(self, "btn_server_search", None),
         ):
-            button.configure(state=state)
+            if button is not None:
+                button.configure(state=state)
         self.btn_stop.configure(state="normal" if busy else "disabled")
         if hasattr(self, "folder_combo"):
             self.folder_combo.configure(state="disabled" if busy else "readonly")
@@ -388,7 +432,9 @@ class SpamCleanerApp:
     def _update_status(self) -> None:
         selected = self._selected_sender_emails()
         query = self.search_var.get()
-        selected_messages = self.controller.selected_message_count(selected or None, query=query)
+        selected_messages = self.controller.selected_message_count(
+            selected or None, query=query, keyword=self.message_keyword_var.get()
+        )
         shown = len(self.message_tree.get_children())
         summary = self.controller.status_summary(len(selected), selected_messages)
         if selected_messages > shown:
@@ -406,6 +452,20 @@ class SpamCleanerApp:
             except Exception:
                 pass
         self._search_after = self.root.after(SEARCH_DEBOUNCE_MS, self._start_interactive_view_refresh)
+
+    def _on_message_keyword_typed(self, *_args) -> None:
+        if self._message_keyword_after is not None:
+            try:
+                self.root.after_cancel(self._message_keyword_after)
+            except Exception:
+                pass
+        self._message_keyword_after = self.root.after(
+            SEARCH_DEBOUNCE_MS, self._start_keyword_refresh
+        )
+
+    def _start_keyword_refresh(self) -> None:
+        self._message_keyword_after = None
+        self._start_background_view_refresh(interactive=True, selection_only=True)
 
     def _refresh_interval(self) -> float:
         # Leave the Tk thread free for at least as long as the last rebuild took.
@@ -437,6 +497,7 @@ class SpamCleanerApp:
         senders = self._selected_sender_emails()
         return {
             "query": self.search_var.get(),
+            "message_keyword": self.message_keyword_var.get(),
             "sort_key": self._sort_key_from_label(),
             "sender_emails": senders,
             "message_sort_column": self.controller.message_sort_column,
@@ -472,9 +533,10 @@ class SpamCleanerApp:
             folder=folder,
             order_column=snapshot["message_sort_column"],
             descending=snapshot["message_sort_desc"],
+            keyword=snapshot.get("message_keyword") or "",
         )
         selected_messages = self._selected_count_for_view(
-            sender_emails, snapshot["query"], messages
+            sender_emails, snapshot["query"], messages, snapshot.get("message_keyword") or ""
         )
         status = self.controller.status_summary(
             len(sender_emails), selected_messages, folder=folder
@@ -491,6 +553,7 @@ class SpamCleanerApp:
             "sender_emails": sender_emails,
             "status": status,
             "query": snapshot["query"],
+            "message_keyword": snapshot.get("message_keyword") or "",
             "sort_key": snapshot["sort_key"],
             "folder": folder,
             "message_sort_column": snapshot["message_sort_column"],
@@ -501,6 +564,7 @@ class SpamCleanerApp:
         folder = model.get("folder")
         return (
             (model.get("query") or "") == self.search_var.get()
+            and (model.get("message_keyword") or "") == self.message_keyword_var.get()
             and model.get("sort_key") == self._sort_key_from_label()
             and folder == self.controller.folder
             and model.get("message_sort_column") == self.controller.message_sort_column
@@ -517,9 +581,10 @@ class SpamCleanerApp:
             folder=folder,
             order_column=snapshot["message_sort_column"],
             descending=snapshot["message_sort_desc"],
+            keyword=snapshot.get("message_keyword") or "",
         )
         selected_messages = self._selected_count_for_view(
-            sender_emails, snapshot["query"], messages
+            sender_emails, snapshot["query"], messages, snapshot.get("message_keyword") or ""
         )
         status = self.controller.status_summary(
             len(sender_emails), selected_messages, folder=folder
@@ -537,17 +602,20 @@ class SpamCleanerApp:
             "sender_emails": sender_emails,
             "status": status,
             "query": snapshot["query"],
+            "message_keyword": snapshot.get("message_keyword") or "",
             "sort_key": snapshot["sort_key"],
             "folder": folder,
             "message_sort_column": snapshot["message_sort_column"],
             "message_sort_desc": snapshot["message_sort_desc"],
         }
 
-    def _selected_count_for_view(self, sender_emails, query, messages) -> int:
+    def _selected_count_for_view(self, sender_emails, query, messages, keyword="") -> int:
         """Avoid a second full-folder count when the pane is not capped."""
         if len(messages) < MESSAGE_LIST_LIMIT:
             return len(messages)
-        return self.controller.selected_message_count(sender_emails or None, query=query)
+        return self.controller.selected_message_count(
+            sender_emails or None, query=query, keyword=keyword
+        )
 
     def _start_background_view_refresh(
         self, *, interactive: bool = False, selection_only: bool = False
@@ -645,6 +713,7 @@ class SpamCleanerApp:
             finally:
                 self._suppress_sender_select = False
         self.controller.query = model.get("query") or ""
+        self.controller.message_keyword = model.get("message_keyword") or ""
         if model.get("sort_key") is not None:
             self.controller.sort_key = model["sort_key"]
         painted_senders = self._selected_sender_emails()
@@ -865,23 +934,128 @@ class SpamCleanerApp:
             self.progress_var.set("Stopping…")
 
     # ----------------------------------------------------------- connection
+    def _settings_cache_path(self):
+        return self.controller.cache.path
+
+    def _restore_last_account(self) -> None:
+        saved = load_last_account(self._settings_cache_path())
+        if not saved:
+            return
+        folder_label = str(saved.get("folder") or "Inbox")
+        if folder_label.upper() == "SPAM" or folder_label == "Spam":
+            self.folder_var.set("Spam")
+            self.controller.folder = FolderId.SPAM
+        else:
+            self.folder_var.set("Inbox")
+            self.controller.folder = FolderId.INBOX
+        account_key = str(saved.get("account_key") or "")
+        if not account_key:
+            mode = str(saved.get("mode") or "")
+            if mode.startswith("Demo"):
+                account_key = "demo"
+            elif mode.startswith("IMAP"):
+                host = str(saved.get("host") or "").lower()
+                user = str(saved.get("username") or "").lower()
+                if host and user:
+                    account_key = f"imap:{host}:{user}"
+        self.controller.offline_account_key = account_key
+        self.controller.offline_account_label = str(
+            saved.get("account_label") or saved.get("username") or account_key
+        )
+        if account_key:
+            self._start_background_view_refresh(interactive=True)
+        self.root.after(120, self._maybe_auto_connect)
+
+    def _maybe_auto_connect(self) -> None:
+        if self._busy or self.controller.backend:
+            return
+        saved = load_last_account(self._settings_cache_path())
+        if not saved:
+            return
+        mode = str(saved.get("mode") or "")
+        if mode.startswith("Demo"):
+            self.reconnect_last_account()
+            return
+        if mode.startswith("Gmail"):
+            credentials = str(saved.get("credentials") or "")
+            token = str(default_imap_token_path(credentials or None))
+            try:
+                ready = bool(credentials) and saved_token_can_reconnect(credentials, token)
+            except Exception:
+                ready = False
+            if ready:
+                self.reconnect_last_account()
+
+    def reconnect_last_account(self) -> None:
+        saved = load_last_account(self._settings_cache_path())
+        if not saved:
+            self.open_connect_dialog()
+            return
+        mode = str(saved.get("mode") or "")
+        folder = FolderId.SPAM if str(saved.get("folder") or "").upper() in {"SPAM", "SPAM"} or saved.get("folder") == "Spam" else FolderId.INBOX
+        if str(saved.get("folder") or "") == "Spam":
+            folder = FolderId.SPAM
+        payload = {
+            "mode": mode or "Demo Mode",
+            "folder": folder,
+            "username": saved.get("username") or "",
+            "email": saved.get("username") or "",
+            "host": saved.get("host") or "",
+            "port": int(saved.get("port") or 993),
+            "security": saved.get("security") or "ssl",
+            "spam_folder": saved.get("spam_folder") or "",
+            "trash_folder": saved.get("trash_folder") or "",
+            "credentials": saved.get("credentials") or "",
+            "preset": saved.get("preset") or "",
+            "password": "",
+        }
+        if mode.startswith("IMAP"):
+            account_key = str(saved.get("account_key") or "")
+            password = load_imap_password(account_key) if account_key else ""
+            if not password:
+                self.open_connect_dialog()
+                return
+            payload["password"] = password
+        self._connect_with_payload(payload)
+
     def open_connect_dialog(self) -> None:
-        dialog = ConnectionDialog(self.root, initial_folder=self._current_folder())
+        saved = load_last_account(self._settings_cache_path())
+        dialog = ConnectionDialog(
+            self.root, initial_folder=self._current_folder(), initial=saved
+        )
         self.root.wait_window(dialog)
+        if getattr(dialog, "forgot", False):
+            saved_now = load_last_account(self._settings_cache_path()) or saved or {}
+            forget_imap_password(str(saved_now.get("account_key") or ""))
+            forget_last_account(self._settings_cache_path())
+            self.controller.offline_account_key = ""
+            self.controller.offline_account_label = ""
+            if not self.controller.backend:
+                self._clear_panes()
+            messagebox.showinfo(
+                "Saved account forgotten",
+                "The last account details were removed from this computer. "
+                "Connect again when you want to save a new default.",
+                parent=self.root,
+            )
+            return
         if not dialog.result:
             return
-        payload = dialog.result
+        self._connect_with_payload(dialog.result)
+
+    def _connect_with_payload(self, payload: dict) -> None:
         self.folder_var.set(payload["folder"].label)
         self.controller.folder = payload["folder"]
 
         def work() -> None:
             mode = payload["mode"]
+            password = payload.get("password") or ""
             if mode.startswith("Demo"):
                 backend = DemoBackend()
             elif mode.startswith("IMAP"):
                 backend = ImapBackend(
                     username=payload["username"],
-                    password=payload["password"],
+                    password=password,
                     host=payload["host"],
                     port=payload["port"],
                     security=payload["security"],
@@ -899,6 +1073,32 @@ class SpamCleanerApp:
                     )
                 backend = GmailImapOAuthBackend(credentials_path=payload["credentials"])
             self.controller.connect(backend)
+            self.controller.offline_account_key = backend.account_key()
+            self.controller.offline_account_label = backend.account_label()
+            save_last_account(
+                {
+                    "mode": mode,
+                    "folder": payload["folder"].label,
+                    "host": payload.get("host") or "",
+                    "port": payload.get("port") or 993,
+                    "security": payload.get("security") or "ssl",
+                    "username": (
+                        payload.get("username")
+                        or payload.get("email")
+                        or getattr(backend, "username", "")
+                        or backend.account_label()
+                    ),
+                    "credentials": payload.get("credentials") or "",
+                    "spam_folder": payload.get("spam_folder") or "",
+                    "trash_folder": payload.get("trash_folder") or "",
+                    "preset": payload.get("preset") or "",
+                    "account_key": backend.account_key(),
+                    "account_label": backend.account_label(),
+                },
+                cache_path=self._settings_cache_path(),
+            )
+            if mode.startswith("IMAP") and password:
+                store_imap_password(backend.account_key(), password)
             # Instant cached view is marshaled after connect; then fetch a first page
             # only when this folder has no indexed headers yet.
             if self.controller.indexed_count() == 0:
@@ -940,6 +1140,7 @@ class SpamCleanerApp:
             self.folder_var.set(self.controller.folder.label)
             return
         self.controller.folder = self._current_folder()
+        self._kept_ids.clear()
         self._begin_view_generation()
         self._clear_panes()
         self._start_background_view_refresh(interactive=True)
@@ -1051,6 +1252,42 @@ class SpamCleanerApp:
         self._progress_mode = "preload"
         self._run_background(work, "Pre-load finished")
 
+    def search_sender_on_server(self) -> None:
+        """Search the mail server for a sender that may not be cached yet."""
+        if not self.controller.backend:
+            messagebox.showinfo("Not connected", "Connect to a mailbox first.", parent=self.root)
+            return
+        query = (self.server_search_var.get() or "").strip()
+        if not query:
+            messagebox.showinfo(
+                "Find sender",
+                "Type a sender address or name, then click Search server.",
+                parent=self.root,
+            )
+            return
+        folder = self.controller.folder
+        backend = self.controller.backend
+
+        def work() -> None:
+            found = self.controller.search_sender_on_server(
+                query,
+                progress=self._progress,
+                cancelled=self._cancel.is_set,
+                on_saved=self._request_refresh,
+                folder=folder,
+                backend=backend,
+            )
+            if self._cancel.is_set():
+                self._ui_queue.put(("info", f"Search stopped. Loaded {found} matching header(s) so far."))
+            elif found == 0:
+                self._ui_queue.put(("info", f"No messages from “{query}” were found in {folder.label}."))
+            else:
+                # Show the matching senders in the local Quick Filter after the cache write.
+                self.root.after(0, lambda: self.search_var.set(query))
+
+        self._progress_mode = "load"
+        self._run_background(work, "Sender search finished")
+
     # --------------------------------------------------------------- views
     def refresh_views(self) -> None:
         """Paint the current cache. Interactive UI paths use the background refresh."""
@@ -1058,6 +1295,7 @@ class SpamCleanerApp:
         snapshot["generation"] = self._begin_view_generation()
         # Keep controller fields in sync for later selection/status actions.
         self.controller.query = snapshot["query"]
+        self.controller.message_keyword = snapshot.get("message_keyword") or ""
         self.controller.sort_key = snapshot["sort_key"]
         model = self._compute_view_model(snapshot)
         self._apply_view_model(model, background=False)
@@ -1078,11 +1316,13 @@ class SpamCleanerApp:
                 if message.display_name
                 else message.sender_email
             )
+            keep_mark = "☑" if message.msg_id in self._kept_ids else "☐"
             self.message_tree.insert(
                 "",
                 "end",
                 iid=message.msg_id,
                 values=(
+                    keep_mark,
                     message.subject,
                     from_label,
                     format_display_date(message.date),
@@ -1090,6 +1330,46 @@ class SpamCleanerApp:
                 ),
                 tags=(tag,),
             )
+
+    def _on_message_click(self, event) -> Optional[str]:
+        if self.message_tree.identify("region", event.x, event.y) != "cell":
+            return None
+        if self.message_tree.identify_column(event.x) != "#1":
+            return None
+        row = self.message_tree.identify_row(event.y)
+        if not row:
+            return None
+        self._toggle_keep(row)
+        return "break"
+
+    def _toggle_keep(self, msg_id: str) -> None:
+        if msg_id in self._kept_ids:
+            self._kept_ids.discard(msg_id)
+            mark = "☐"
+        else:
+            self._kept_ids.add(msg_id)
+            mark = "☑"
+        if self.message_tree.exists(msg_id):
+            values = list(self.message_tree.item(msg_id, "values"))
+            if values:
+                values[0] = mark
+                self.message_tree.item(msg_id, values=values)
+
+    def select_all_keep(self) -> None:
+        for msg_id in self.message_tree.get_children():
+            self._kept_ids.add(msg_id)
+            values = list(self.message_tree.item(msg_id, "values"))
+            if values:
+                values[0] = "☑"
+                self.message_tree.item(msg_id, values=values)
+
+    def deselect_all_keep(self) -> None:
+        for msg_id in self.message_tree.get_children():
+            self._kept_ids.discard(msg_id)
+            values = list(self.message_tree.item(msg_id, "values"))
+            if values:
+                values[0] = "☐"
+                self.message_tree.item(msg_id, values=values)
 
     def _reload_messages(self) -> None:
         self._start_background_view_refresh(interactive=True, selection_only=True)
@@ -1110,7 +1390,7 @@ class SpamCleanerApp:
         msg_id = selection[0]
         self._selected_message_id = msg_id
         values = self.message_tree.item(msg_id, "values")
-        subject, from_label, date_label, size_label = values
+        _keep, subject, from_label, date_label, size_label = values
         self.preview_subject.configure(text=subject or "(no subject)")
         self.preview_from.configure(text=f"From: {from_label}")
         self.preview_date.configure(text=f"Date: {date_label}")
@@ -1168,6 +1448,8 @@ class SpamCleanerApp:
         self._on_sort_changed()
 
     def _sort_messages_by_column(self, column: str) -> None:
+        if column == "keep":
+            return
         if self.controller.message_sort_column == column:
             self.controller.message_sort_desc = not self.controller.message_sort_desc
         else:
@@ -1208,14 +1490,21 @@ class SpamCleanerApp:
         backend = self.controller.backend
         account = self.controller.account_key
         loaded_ids = self.controller.cache.message_ids_for_senders(account, folder.value, senders)
-        loaded_bytes = self.controller.cache.total_size_bytes(account, folder.value, msg_ids=loaded_ids)
+        keep_ids = [msg_id for msg_id in loaded_ids if msg_id in self._kept_ids]
+        delete_loaded_ids = [msg_id for msg_id in loaded_ids if msg_id not in self._kept_ids]
+        loaded_bytes = self.controller.cache.total_size_bytes(
+            account, folder.value, msg_ids=delete_loaded_ids
+        )
+        keep_bytes = self.controller.cache.total_size_bytes(account, folder.value, msg_ids=keep_ids)
         dialog = DeleteConfirmDialog(
             self.root,
             senders=senders,
-            loaded_count=len(loaded_ids),
+            loaded_count=len(delete_loaded_ids),
             loaded_bytes=loaded_bytes,
             folder_label=folder.label,
             mode=mode,
+            keep_count=len(keep_ids),
+            keep_bytes=keep_bytes,
         )
         self.root.wait_window(dialog)
         if dialog.result is None:
@@ -1231,9 +1520,15 @@ class SpamCleanerApp:
                 folder=folder,
                 backend=backend,
             )
-            ids = resolved.ids
-            size_bytes = self.controller.cache.total_size_bytes(
-                resolved.account_key, resolved.folder.value, msg_ids=ids
+            keep_now = set(keep_ids)
+            ids = [msg_id for msg_id in resolved.ids if msg_id not in keep_now]
+            resolved.ids = ids
+            size_bytes, size_unknown = self.controller.ensure_headers_cached(
+                ids,
+                folder=resolved.folder,
+                backend=resolved.backend,
+                cancelled=self._cancel.is_set,
+                progress=self._progress,
             )
             # Server-side search may find messages that are not cached yet.
             confirmed = {"ok": False}
@@ -1247,6 +1542,8 @@ class SpamCleanerApp:
                     size_bytes,
                     mode,
                     resolved.folder.label,
+                    keep_count=len(keep_now),
+                    size_unknown=size_unknown,
                 )
                 done.set()
 
@@ -1255,8 +1552,14 @@ class SpamCleanerApp:
             if not confirmed["ok"] or not ids:
                 return
             result = self.controller.delete_messages(
-                resolved, mode, progress=self._progress, cancelled=self._cancel.is_set
+                resolved,
+                mode,
+                progress=self._progress,
+                cancelled=self._cancel.is_set,
+                keep_ids=keep_now,
             )
+            for msg_id in result.deleted_ids:
+                self._kept_ids.discard(msg_id)
             summary = (
                 f"Deleted {result.deleted} of {result.requested} email(s) "
                 f"({format_size_mb(result.freed_bytes)})."

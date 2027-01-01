@@ -35,6 +35,7 @@ class FakeIMAP:
         self.fail_login = False
         self.supports_move = supports_move
         self.supports_uidplus = supports_uidplus
+        self.supports_xgm = False
         self.move_returns_no = False
         self.search_returns_no = False
         self.literal = None
@@ -107,6 +108,8 @@ class FakeIMAP:
             caps += " UIDPLUS"
         if self.supports_move:
             caps += " MOVE"
+        if getattr(self, "supports_xgm", False):
+            caps += " X-GM-EXT-1"
         return "OK", [caps.encode("ascii")]
 
     def list(self, *args, **kwargs):
@@ -216,7 +219,14 @@ class FakeIMAP:
         )
         found = self._in_selected()
         upper = criteria.upper()
-        if "FROM" in upper:
+        if "X-GM-RAW" in upper:
+            raw = criteria.split("X-GM-RAW", 1)[1].strip().strip('"')
+            needle = raw
+            if needle.lower().startswith("from:"):
+                needle = needle[5:]
+            needle = needle.strip().strip('"').lower()
+            found = [m for m in found if needle and needle in m.from_header.lower()]
+        elif "FROM" in upper:
             if self.literal is not None:
                 needle = (
                     self.literal.decode("utf-8")

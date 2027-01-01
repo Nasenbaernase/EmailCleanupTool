@@ -520,6 +520,7 @@ class HeaderCache:
         order_column: str = "date",
         descending: bool = True,
         query: str = "",
+        keyword: str = "",
     ) -> list[SpamMessage]:
         sql = """
             SELECT msg_id, sender_email, display_name, subject, date_iso, timestamp, size_bytes
@@ -536,6 +537,13 @@ class HeaderCache:
             pattern = _like_needle(needle)
             sql += " AND search_fold LIKE ? ESCAPE '\\'"
             params.append(pattern)
+        keyword_text = (keyword or "").strip()
+        if keyword_text:
+            # Message-list keyword search is subject-first, and still matches
+            # the precomputed fold so From/name hits stay findable.
+            sql += " AND (unicode_casefold(subject) LIKE ? ESCAPE '\\' OR search_fold LIKE ? ESCAPE '\\')"
+            pattern = _like_needle(keyword_text)
+            params.extend([pattern, pattern])
         sql += " ORDER BY " + _message_order_sql(order_column, descending)
         if limit is not None:
             sql += " LIMIT ?"
@@ -785,6 +793,7 @@ class HeaderCache:
         folder: str,
         sender_emails: Optional[Sequence[str]] = None,
         query: str = "",
+        keyword: str = "",
     ) -> int:
         sql = "SELECT COUNT(*) AS n FROM messages WHERE account_key=? AND folder=?"
         params: list[object] = [account_key, folder]
@@ -796,6 +805,11 @@ class HeaderCache:
         if needle:
             sql += " AND search_fold LIKE ? ESCAPE '\\'"
             params.append(_like_needle(needle))
+        keyword_text = (keyword or "").strip()
+        if keyword_text:
+            sql += " AND (unicode_casefold(subject) LIKE ? ESCAPE '\\' OR search_fold LIKE ? ESCAPE '\\')"
+            pattern = _like_needle(keyword_text)
+            params.extend([pattern, pattern])
         with self._read_lock:
             row = self._read_conn.execute(sql, params).fetchone()
         return int(row["n"] if row else 0)

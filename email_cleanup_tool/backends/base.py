@@ -120,6 +120,22 @@ class SpamBackend(ABC):
     ) -> "DeleteResult":
         raise NotImplementedError
 
+    def search_from_query(
+        self,
+        folder: FolderId,
+        query: str,
+        progress: Optional[ProgressCallback] = None,
+        cancelled: Optional[CancelCallback] = None,
+        on_messages: Optional[Callable[[Sequence[SpamMessage]], None]] = None,
+        skip_ids: Optional[set[str]] = None,
+    ) -> list[SpamMessage]:
+        """Search the server for messages whose From matches ``query``.
+
+        ``query`` may be an address or a display name. Matching headers are
+        returned so the controller can cache them without paging the folder.
+        """
+        raise NotImplementedError("This backend cannot search the server by sender.")
+
     def search_all_sender_ids(
         self,
         folder: FolderId,

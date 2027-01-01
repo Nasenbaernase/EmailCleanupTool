@@ -70,7 +70,7 @@ cd email-cleanup-tool
 python3 -m email_cleanup_tool
 ```
 
-On first launch choose **Demo Mode** and click **Connect**. You should see senders, message counts, and **Size (MB)** immediately.
+On first launch choose **Demo Mode** and click **Connect**. You should see senders, message counts, and **Size (MB)** immediately. Later launches restore the last account and its cached mail.
 
 ---
 
@@ -78,9 +78,9 @@ On first launch choose **Demo Mode** and click **Connect**. You should see sende
 
 The layout follows a classic three-pane mail reader:
 
-1. **Toolbar** — Connect / Account, Refresh, Load More, Pre-load Index, Stop / Cancel, Delete All from Sender(s), Trash vs Permanent Delete, folder, **Headers: [ 1000 ] [ OK ]**, and Quick Filter.
+1. **Toolbar** — Connect / Account, Reconnect, Refresh, Load More, Pre-load Index, Stop / Cancel, Delete All from Sender(s), Trash vs Permanent Delete, folder, **Headers: [ 1000 ] [ OK ]**, and Quick Filter.
 2. **Left pane** — **All Senders**, then each unique sender with Count, **Size (MB)**, and Latest Date. Multi-select is supported. Default sort is highest email count; you can also sort by size, date, or name.
-3. **Top-right pane** — messages for the selected sender(s): Subject, From, Date, Size.
+3. **Top-right pane** — messages for the selected sender(s): Keep, Subject, From, Date, Size. A **Keyword** box filters that list. **Select all** / **Deselect all** check or uncheck Keep on the rows that currently match the keyword.
 4. **Bottom-right pane** — Subject, From, Date, Size, and a plain-text preview. The body is downloaded only when you click a message.
 5. **Progress bar** — a horizontal bar above the status line while headers load (Refresh, Load More, Pre-load Index) or mail is deleted. It fills as work advances, and it hides when the job finishes, fails, or is stopped.
 6. **Status bar** — backend, folder, indexed count, sender count, total **MB**, and selection summary.
@@ -102,15 +102,19 @@ The app never downloads an entire 500,000-message Inbox at once.
 - Refresh, Load More, and Delete All from Sender(s) use the same bar. Delete progress follows the deleted count, for example 7 of 20.
 - Later Load More / Pre-load pages ask IMAP for a small UID window, not every remaining message in the folder.
 - Quick Filter waits briefly after typing, then searches the local cache.
+- **Find sender on server** looks up a sender address or name on the mail server even if that sender is not in the cache yet. IMAP uses `SEARCH FROM`. Gmail can also use `X-GM-RAW from:`. Matching headers are saved like a normal load. The folder’s resume cursor is left unchanged, so Load More cannot skip mail. Stop / Cancel and the progress bar apply.
+- In a sender’s message list, type a **Keyword** to filter by subject. Check **Keep** on messages you want to spare. **Select all** and **Deselect all** apply to the rows that currently match the keyword. Delete then removes that sender’s other messages, including mail found on the server that was not cached yet. Kept messages are never deleted.
 - Gmail IMAP downloads headers and sizes only (`BODY.PEEK`), so messages are not marked read and bandwidth stays well below Gmail’s roughly 2,500 MB/day IMAP download limit for header indexing.
 
-To wipe a spammer you spotted in the newest page, choose **Find and delete ALL emails from the selected sender(s)** in the confirmation dialog. IMAP `FROM` search is only a candidate list. The app fetches each candidate's From header and deletes a message only when the parsed address exactly matches the selected sender.
+To wipe a spammer you spotted in the newest page, choose **Find and delete ALL emails from the selected sender(s)** in the confirmation dialog. IMAP `FROM` search is only a candidate list. The app fetches each candidate's From header and deletes a message only when the parsed address exactly matches the selected sender. The confirmation shows the real count and **MB**, including messages that were not cached yet. If a size cannot be read, the dialog says so instead of showing a wrong total.
+
+When you start the app again, it restores the last connection type, host, port, username, folder, and credentials-file path, and shows cached mail for that account right away. **Reconnect** signs in again. Demo Mode reconnects automatically. Gmail Google sign-in reconnects automatically when a saved token is still valid. IMAP passwords are not stored in the settings file; install the optional `keyring` package to remember a password in the operating system store, otherwise the app asks for it. **Forget saved account** in Connect / Account clears the saved details.
 
 ### Deletion safety
 
 - Default action is **Move to Trash**.
 - **Permanently Delete** is marked irreversible.
-- A confirmation dialog always lists the selected senders, the exact message count, and the total **MB** that will be freed.
+- A confirmation dialog always lists the selected senders, the keep count, the exact delete count, and the total **MB** that will be freed.
 - After deletion, the sender list, message list, and SQLite cache are updated, and a summary reports how many messages were removed.
 
 ---

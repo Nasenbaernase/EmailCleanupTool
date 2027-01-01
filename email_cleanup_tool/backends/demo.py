@@ -254,6 +254,56 @@ class DemoBackend(SpamBackend):
                     found.add(uid)
         return found
 
+    def search_from_query(
+        self,
+        folder: FolderId,
+        query: str,
+        progress: Optional[ProgressCallback] = None,
+        cancelled: Optional[CancelCallback] = None,
+        on_messages: Optional[Callable[[Sequence[SpamMessage]], None]] = None,
+        skip_ids: Optional[set[str]] = None,
+    ) -> list[SpamMessage]:
+        self._require()
+        needle = (query or "").strip().casefold()
+        if not needle:
+            return []
+        cached = set(skip_ids or [])
+        matches: list[SpamMessage] = []
+        items = self._sorted(folder)
+        total = len(items)
+        scanned = 0
+        for message in items:
+            if cancelled and cancelled():
+                break
+            scanned += 1
+            haystack = " ".join(
+                [
+                    message.sender_email or "",
+                    message.display_name or "",
+                    message.from_raw or "",
+                ]
+            ).casefold()
+            if needle in haystack:
+                item = SpamMessage(
+                    msg_id=message.msg_id,
+                    sender_email=message.sender_email,
+                    display_name=message.display_name,
+                    subject=message.subject,
+                    date=message.date,
+                    date_raw=message.date_raw,
+                    from_raw=message.from_raw,
+                    snippet="",
+                    body="",
+                    body_loaded=False,
+                    size_bytes=message.size_bytes,
+                )
+                matches.append(item)
+                if on_messages and item.msg_id not in cached:
+                    on_messages([item])
+            if progress:
+                progress(f"Loaded {scanned} / {total}...", scanned, total)
+        return matches
+
     def search_sender_ids(
         self,
         folder: FolderId,

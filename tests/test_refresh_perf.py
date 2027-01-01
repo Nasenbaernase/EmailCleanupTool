@@ -221,7 +221,7 @@ def test_sender_selection_reloads_only_that_sender(cache_path):
     rows = app.message_tree.get_children()
     assert rows
     for iid in rows:
-        from_label = app.message_tree.item(iid, "values")[1]
+        from_label = app.message_tree.item(iid, "values")[2]
         assert "sender00002@example.com" in from_label
     root.destroy()
     controller.close()
@@ -424,7 +424,7 @@ def test_message_sort_during_inflight_job_is_not_overwritten(cache_path):
     app._ui_queue.put(("views", stale))
     app._poll_queue()
     _pump(root, 1.5, done=lambda: not app._view_refresh_running)
-    subjects = [app.message_tree.item(iid, "values")[0] for iid in app.message_tree.get_children()]
+    subjects = [app.message_tree.item(iid, "values")[1] for iid in app.message_tree.get_children()]
     assert subjects == sorted(subjects, key=str.lower, reverse=app.controller.message_sort_desc)
     root.destroy()
     controller.close()
@@ -560,7 +560,7 @@ def test_selection_mismatch_does_not_paint_stale_messages(cache_path):
     assert app._selection_refresh_pending or app._view_refresh_running
     _pump(root, 1.5, done=lambda: not app._view_refresh_running and bool(app.message_tree.get_children()))
     for iid in app.message_tree.get_children():
-        assert "sender00002@example.com" in app.message_tree.item(iid, "values")[1]
+        assert "sender00002@example.com" in app.message_tree.item(iid, "values")[2]
     root.destroy()
     controller.close()
 

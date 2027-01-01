@@ -13,6 +13,7 @@ client_secret*.json
 *.db
 *.sqlite
 *.sqlite3
+last_account.json
 *.db-journal
 *.sqlite-journal
 cache/

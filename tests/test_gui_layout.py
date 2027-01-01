@@ -64,7 +64,7 @@ def test_three_pane_layout_columns_and_toolbar(cache_path):
 
     # Message pane columns
     message_cols = app.message_tree.cget("columns")
-    assert message_cols == ("subject", "from", "date", "size")
+    assert message_cols == ("keep", "subject", "from", "date", "size")
 
     # Classic paned layout exists
     paned = [child for child in root.winfo_children() if isinstance(child, tk.PanedWindow) or child.winfo_class() == "TPanedwindow"]

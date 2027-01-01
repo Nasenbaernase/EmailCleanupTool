@@ -20,25 +20,40 @@ SECURITY_VALUES = {"SSL/TLS": "ssl", "STARTTLS": "starttls"}
 class ConnectionDialog(tk.Toplevel):
     """Collect Demo / IMAP / OAuth settings. Password characters stay masked."""
 
-    def __init__(self, master: tk.Misc, initial_folder: FolderId = FolderId.INBOX) -> None:
+    def __init__(
+        self,
+        master: tk.Misc,
+        initial_folder: FolderId = FolderId.INBOX,
+        initial: Optional[dict] = None,
+    ) -> None:
         super().__init__(master)
         self.title("Connect / Account")
         self.resizable(False, False)
         self.result: Optional[dict] = None
+        self.forgot = False
         self.transient(master)
         self.grab_set()
 
-        self.mode = tk.StringVar(value="Demo Mode")
-        self.folder = tk.StringVar(value=initial_folder.label)
-        self.preset = tk.StringVar(value="Gmail")
-        self.host = tk.StringVar(value="imap.gmail.com")
-        self.port = tk.StringVar(value="993")
-        self.security = tk.StringVar(value="SSL/TLS")
-        self.email = tk.StringVar()
+        saved = initial or {}
+        self._saved_host = bool(saved.get("host"))
+        saved_mode = str(saved.get("mode") or "Demo Mode")
+        saved_folder = str(saved.get("folder") or initial_folder.label)
+        if saved_folder.upper() == "SPAM":
+            saved_folder = "Spam"
+        elif saved_folder.upper() == "INBOX":
+            saved_folder = "Inbox"
+        self.mode = tk.StringVar(value=saved_mode if saved_mode else "Demo Mode")
+        self.folder = tk.StringVar(value=saved_folder or initial_folder.label)
+        self.preset = tk.StringVar(value=str(saved.get("preset") or "Gmail"))
+        self.host = tk.StringVar(value=str(saved.get("host") or "imap.gmail.com"))
+        self.port = tk.StringVar(value=str(saved.get("port") or "993"))
+        security_value = str(saved.get("security") or "ssl")
+        self.security = tk.StringVar(value=SECURITY_LABELS.get(security_value, "SSL/TLS"))
+        self.email = tk.StringVar(value=str(saved.get("username") or saved.get("email") or ""))
         self.password = tk.StringVar()
-        self.spam_folder = tk.StringVar()
-        self.trash_folder = tk.StringVar()
-        self.credentials = tk.StringVar()
+        self.spam_folder = tk.StringVar(value=str(saved.get("spam_folder") or ""))
+        self.trash_folder = tk.StringVar(value=str(saved.get("trash_folder") or ""))
+        self.credentials = tk.StringVar(value=str(saved.get("credentials") or ""))
 
         body = ttk.Frame(self, padding=14)
         body.grid(row=0, column=0, sticky="nsew")
@@ -123,8 +138,10 @@ class ConnectionDialog(tk.Toplevel):
         buttons.grid(row=13, column=0, columnspan=3, sticky="e", pady=(10, 0))
         ttk.Button(buttons, text="Cancel", command=self._cancel).pack(side="right", padx=(6, 0))
         ttk.Button(buttons, text="Connect", command=self._ok).pack(side="right")
+        ttk.Button(buttons, text="Forget saved account", command=self._forget).pack(side="left")
 
-        self._apply_preset()
+        if not self._saved_host:
+            self._apply_preset()
         self._sync_fields()
         self.bind("<Return>", lambda _e: self._ok())
         self.bind("<Escape>", lambda _e: self._cancel())
@@ -250,6 +267,12 @@ class ConnectionDialog(tk.Toplevel):
         self.result = payload
         self.destroy()
 
+    def _forget(self) -> None:
+        self.password.set("")
+        self.forgot = True
+        self.result = None
+        self.destroy()
+
     def _cancel(self) -> None:
         self.password.set("")
         self.result = None
@@ -267,6 +290,8 @@ class DeleteConfirmDialog(tk.Toplevel):
         loaded_bytes: int,
         folder_label: str,
         mode: DeleteMode,
+        keep_count: int = 0,
+        keep_bytes: int = 0,
     ) -> None:
         super().__init__(master)
         self.title("Confirm deletion")
@@ -292,6 +317,21 @@ class DeleteConfirmDialog(tk.Toplevel):
             justify="left",
         ).pack(anchor="w", pady=(0, 8))
 
+        keep_line = ""
+        if keep_count:
+            keep_line = (
+                f"\nKeeping {keep_count} checked message(s) "
+                f"({format_size_mb(keep_bytes)}). Those messages will not be deleted."
+            )
+        ttk.Label(
+            body,
+            text=(
+                f"Will delete {loaded_count} indexed message(s) totaling {format_size_mb(loaded_bytes)}."
+                f"{keep_line}"
+            ),
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+
         ttk.Radiobutton(
             body,
             text=(
@@ -305,7 +345,7 @@ class DeleteConfirmDialog(tk.Toplevel):
             body,
             text=(
                 "Find and delete ALL emails from the selected sender(s) in the current folder "
-                "(server-side search; exact count is confirmed next)"
+                "(server-side search; exact count is confirmed next; kept messages stay)"
             ),
             variable=self.scope,
             value=DeleteScope.ALL_IN_FOLDER.value,
@@ -341,17 +381,33 @@ def confirm_exact_delete(
     size_bytes: int,
     mode: DeleteMode,
     folder_label: str,
+    keep_count: int = 0,
+    size_unknown: int = 0,
 ) -> bool:
     action = "moved to Trash" if mode is DeleteMode.TRASH else "PERMANENTLY DELETED"
     sender_lines = "\n".join(f"  • {item}" for item in senders)
     warning = ""
     if mode is DeleteMode.PERMANENT:
         warning = "\n\nThis cannot be undone."
+    keep_line = ""
+    if keep_count:
+        keep_line = f"Keeping {keep_count} checked message(s). Those will not be deleted.\n\n"
+    if size_unknown:
+        size_text = (
+            f"Delete {count} email(s) from {folder_label}?\n"
+            f"The total size could not be fully determined "
+            f"({size_unknown} message(s) had no size)."
+        )
+    else:
+        size_text = (
+            f"Delete {count} email(s) totaling {format_size_mb(size_bytes)} "
+            f"from {folder_label}?"
+        )
     return messagebox.askyesno(
         "Delete messages?",
         (
-            f"Delete {count} email(s) totaling {format_size_mb(size_bytes)} "
-            f"from {folder_label}?\n\n"
+            f"{size_text}\n\n"
+            f"{keep_line}"
             f"Senders:\n{sender_lines}\n\n"
             f"These messages will be {action}.{warning}"
         ),
