@@ -733,16 +733,87 @@ class SpamCleanerController:
         if callable(clearer):
             clearer()
         ids: list[str] = []
+        saved_ids: set[str] = set()
+
+        def _persist(messages) -> None:
+            fresh = [item for item in messages if item.msg_id not in saved_ids]
+            if not fresh:
+                return
+            self.cache.upsert_messages(account_key, chosen.value, fresh)
+            saved_ids.update(item.msg_id for item in fresh)
+
+        previous_sink = getattr(active, "_sender_header_sink", None)
         try:
+            active._sender_header_sink = _persist  # type: ignore[attr-defined]
             for email in sender_emails:
                 found = active.search_all_sender_ids(
                     chosen, email, cancelled=cancelled, progress=progress
                 )
                 ids.extend(found)
         finally:
+            active._sender_header_sink = previous_sink  # type: ignore[attr-defined]
             if callable(clearer):
                 clearer()
-        return ResolvedDelete(list(dict.fromkeys(ids)), chosen, account_key, uidvalidity, active)
+        unique = list(dict.fromkeys(ids))
+        self.ensure_headers_cached(
+            unique,
+            folder=chosen,
+            backend=active,
+            cancelled=cancelled,
+            progress=progress,
+        )
+        return ResolvedDelete(unique, chosen, account_key, uidvalidity, active)
+
+    def ensure_headers_cached(
+        self,
+        msg_ids: Sequence[str],
+        folder: Optional[FolderId] = None,
+        backend: Optional[SpamBackend] = None,
+        cancelled: Optional[CancelFn] = None,
+        progress: Optional[ProgressFn] = None,
+    ) -> tuple[int, int]:
+        """Fetch and cache headers for ids that are not stored yet.
+
+        Returns ``(known_bytes, unknown_count)``. The folder paging cursor is
+        not changed. A missing size is counted as unknown instead of treated
+        as zero.
+        """
+        if not msg_ids:
+            return 0, 0
+        active, account_key, chosen = self._operation_context(folder, backend)
+        wanted = [str(item) for item in dict.fromkeys(msg_ids)]
+        cached = self.cache.messages_by_ids(account_key, chosen.value, wanted)
+        missing = [msg_id for msg_id in wanted if msg_id not in cached]
+        fetcher = getattr(active, "fetch_headers_for_uids", None)
+        if missing and callable(fetcher):
+            fetched_count = 0
+            for start in range(0, len(missing), 400):
+                if cancelled and cancelled():
+                    break
+                chunk = missing[start : start + 400]
+                try:
+                    loaded = fetcher(chosen, chunk)
+                except Exception:
+                    loaded = []
+                if loaded:
+                    self.cache.upsert_messages(account_key, chosen.value, loaded)
+                fetched_count += len(chunk)
+                if progress:
+                    progress(
+                        f"Loaded {fetched_count} / {len(missing)}...",
+                        fetched_count,
+                        len(missing),
+                    )
+            cached = self.cache.messages_by_ids(account_key, chosen.value, wanted)
+        known_bytes = 0
+        unknown = 0
+        for msg_id in wanted:
+            item = cached.get(msg_id)
+            if item is None:
+                unknown += 1
+            else:
+                known_bytes += int(item.size_bytes or 0)
+        return known_bytes, unknown
 
     def delete_messages(
         self,
@@ -773,7 +844,13 @@ class SpamCleanerController:
             if resolved is not None:
                 resolved.ids = list(msg_ids)
         self._require_matching_uidvalidity(backend, folder, account_key)
-        freed = self.cache.total_size_bytes(account_key, folder.value, msg_ids=list(msg_ids))
+        freed, _unknown_sizes = self.ensure_headers_cached(
+            list(msg_ids),
+            folder=folder,
+            backend=backend,
+            cancelled=cancelled,
+            progress=progress,
+        )
         stored = (
             resolved.uidvalidity
             if resolved and resolved.uidvalidity

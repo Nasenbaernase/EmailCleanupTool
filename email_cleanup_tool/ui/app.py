@@ -1378,8 +1378,12 @@ class SpamCleanerApp:
             keep_now = set(keep_ids)
             ids = [msg_id for msg_id in resolved.ids if msg_id not in keep_now]
             resolved.ids = ids
-            size_bytes = self.controller.cache.total_size_bytes(
-                resolved.account_key, resolved.folder.value, msg_ids=ids
+            size_bytes, size_unknown = self.controller.ensure_headers_cached(
+                ids,
+                folder=resolved.folder,
+                backend=resolved.backend,
+                cancelled=self._cancel.is_set,
+                progress=self._progress,
             )
             # Server-side search may find messages that are not cached yet.
             confirmed = {"ok": False}
@@ -1394,6 +1398,7 @@ class SpamCleanerApp:
                     mode,
                     resolved.folder.label,
                     keep_count=len(keep_now),
+                    size_unknown=size_unknown,
                 )
                 done.set()
 

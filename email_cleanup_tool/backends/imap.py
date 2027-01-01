@@ -1326,10 +1326,11 @@ class ImapBackend(SpamBackend):
         started_validity = self._uidvalidity.get(mailbox, "")
         cache_key = (mailbox, (sender_email or "").strip().lower())
         cached = self._sender_uid_cache.get(cache_key)
+        on_messages = getattr(self, "_sender_header_sink", None)
         if cached is None:
             candidates = self._uid_search_from(sender_email)
             cached, complete_scan = self._uids_with_exact_sender(
-                candidates, sender_email, cancelled=cancelled
+                candidates, sender_email, cancelled=cancelled, on_messages=on_messages
             )
             cached.sort(reverse=True)
             if complete_scan:
@@ -1355,6 +1356,7 @@ class ImapBackend(SpamBackend):
         uids: Sequence[int],
         sender_email: str,
         cancelled: Optional[CancelCallback] = None,
+        on_messages: Optional[Callable[[Sequence[SpamMessage]], None]] = None,
     ) -> tuple[list[int], bool]:
         """Keep SEARCH hits whose parsed From address exactly matches."""
         wanted = normalize_email(sender_email)
@@ -1367,6 +1369,7 @@ class ImapBackend(SpamBackend):
             chunk = list(uids[start : start + FETCH_CHUNK])
             fetched = self._fetch_headers(chunk)
             by_uid = {int(item.msg_id): item for item in fetched}
+            kept_messages: list[SpamMessage] = []
             for uid in chunk:
                 item = by_uid.get(int(uid))
                 if item is None:
@@ -1379,6 +1382,9 @@ class ImapBackend(SpamBackend):
                     and not is_untrustworthy_address(wanted)
                 ):
                     matched.append(int(uid))
+                    kept_messages.append(item)
+            if on_messages and kept_messages:
+                on_messages(kept_messages)
         return matched, True
 
     @_with_connection_lock
